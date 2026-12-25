@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-labelledby="title">
+  <title id="title">CoDeploy</title>
+  <defs>
+    <linearGradient id="folder-back" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#255896"/>
+      <stop offset="1" stop-color="#163966"/>
+    </linearGradient>
+    <linearGradient id="folder-front" x1="0" y1="0" x2="0.8" y2="1">
+      <stop stop-color="#1983b4"/>
+      <stop offset="1" stop-color="#1262a3"/>
+    </linearGradient>
+  </defs>
+  <path fill="#0d2547" opacity=".2" d="M23 28h29l11 10h40a12 12 0 0 1 12 12v50a12 12 0 0 1-12 12H23a12 12 0 0 1-12-12V40a12 12 0 0 1 12-12Z"/>
+  <path fill="url(#folder-back)" d="M22 20h25a10 10 0 0 1 7 3l10 9h38a12 12 0 0 1 12 12v46a12 12 0 0 1-12 12H22a12 12 0 0 1-12-12V32a12 12 0 0 1 12-12Z"/>
+  <path fill="url(#folder-front)" d="M27 40h80a12 12 0 0 1 12 13l-5 43a12 12 0 0 1-12 11H22a12 12 0 0 1-12-13l5-43a12 12 0 0 1 12-11Z"/>
+  <path fill="none" stroke="#83dce9" stroke-opacity=".6" stroke-width="2" stroke-linecap="round" d="M27 42h79"/>
+  <path fill="none" stroke="#f5fbff" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"
+    d="m48 60-13 13 13 13m23-31-13 36m23-31 13 13-13 13"/>
+</svg>
