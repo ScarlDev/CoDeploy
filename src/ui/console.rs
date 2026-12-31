@@ -7,6 +7,32 @@ use gtk4::{self as gtk};
 use crate::model::ProjectConfig;
 use crate::pty_manager::{ProcessManager, ServiceKey, ServiceStatus};
 
+const MAX_RENDERED_LINES: i32 = 3_000;
+
+struct RenderState {
+    key: Option<ServiceKey>,
+    revision: u64,
+    reset_version: u64,
+    committed_lines: u64,
+    has_content: bool,
+    had_pending: bool,
+    last_pty_applied: Option<(ServiceKey, Option<u32>, u16, u16)>,
+}
+
+impl Default for RenderState {
+    fn default() -> Self {
+        Self {
+            key: None,
+            revision: u64::MAX,
+            reset_version: u64::MAX,
+            committed_lines: 0,
+            has_content: false,
+            had_pending: false,
+            last_pty_applied: None,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct ConsolePanel {
     pub root: gtk::Box,
@@ -20,8 +46,8 @@ pub struct ConsolePanel {
     send_btn: gtk::Button,
     mask_btn: gtk::ToggleButton,
     active_key: Rc<RefCell<Option<ServiceKey>>>,
-    last_rendered_key: Rc<RefCell<Option<ServiceKey>>>,
-    last_rendered_revision: Rc<RefCell<u64>>,
+    render_state: Rc<RefCell<RenderState>>,
+    on_select_service: Rc<dyn Fn(String)>,
 }
 
 impl ConsolePanel {
@@ -141,8 +167,7 @@ impl ConsolePanel {
         inner.append(&input_bar);
 
         let active_key: Rc<RefCell<Option<ServiceKey>>> = Rc::new(RefCell::new(None));
-        let last_rendered_key: Rc<RefCell<Option<ServiceKey>>> = Rc::new(RefCell::new(None));
-        let last_rendered_revision = Rc::new(RefCell::new(u64::MAX));
+        let render_state = Rc::new(RefCell::new(RenderState::default()));
 
         // Conectar modo contraseña SSH.
         {
@@ -198,12 +223,15 @@ impl ConsolePanel {
         {
             let manager = manager.clone();
             let active_key = active_key.clone();
-            let last_rev = last_rendered_revision.clone();
+            let rstate = render_state.clone();
             let buf = buffer.clone();
             clear_btn.connect_clicked(move |_| {
                 if let Some(key) = active_key.borrow().clone() {
                     manager.borrow_mut().clear_logs(&key);
-                    *last_rev.borrow_mut() = u64::MAX;
+                    let mut rs = rstate.borrow_mut();
+                    rs.revision = u64::MAX;
+                    rs.has_content = false;
+                    rs.had_pending = false;
                     buf.set_text("");
                 }
             });
@@ -230,9 +258,6 @@ impl ConsolePanel {
             });
         }
 
-        // Mantener referencia al callback para selección de pestañas (se usa en `rebuild_tabs`).
-        let _ = on_select_service;
-
         Self {
             root,
             tabs_box,
@@ -245,8 +270,8 @@ impl ConsolePanel {
             send_btn,
             mask_btn,
             active_key,
-            last_rendered_key,
-            last_rendered_revision,
+            render_state,
+            on_select_service,
         }
     }
 
@@ -256,7 +281,6 @@ impl ConsolePanel {
         project: Option<&ProjectConfig>,
         selected_service_id: Option<&str>,
         manager: &ProcessManager,
-        on_select_service: Rc<dyn Fn(String)>,
     ) {
         while let Some(child) = self.tabs_box.first_child() {
             self.tabs_box.remove(&child);
@@ -303,7 +327,7 @@ impl ConsolePanel {
                 .build();
 
             let sid = service.id.clone();
-            let on_sel = on_select_service.clone();
+            let on_sel = self.on_select_service.clone();
             btn.connect_clicked(move |b| {
                 if b.is_active() {
                     on_sel(sid.clone());
@@ -334,63 +358,177 @@ impl ConsolePanel {
         self.render_logs(manager);
     }
 
-    /// Actualiza el contenido del `TextBuffer` solo si cambió la pestaña o llegaron logs nuevos.
-    pub fn render_logs(&self, manager: &ProcessManager) {
-        let current_key = self.active_key.borrow().clone();
-        let current_rev = current_key
-            .as_ref()
-            .and_then(|k| manager.runtime(k))
-            .map(|rt| rt.log_revision)
-            .unwrap_or(0);
-
-        let same_key = *self.last_rendered_key.borrow() == current_key;
-        let same_rev = *self.last_rendered_revision.borrow() == current_rev;
-        if same_key && same_rev {
+    /// Sincroniza el tamaño del PTY activo con las dimensiones actuales del `TextView`
+    /// utilizando las métricas reales de la fuente Pango (respetando escalado de texto GNOME).
+    pub fn sync_pty_size(&self, manager: &ProcessManager) {
+        let Some(key) = self.active_key.borrow().clone() else {
+            return;
+        };
+        let ServiceStatus::Running { pid } = manager.status(&key) else {
+            return;
+        };
+        let width = self.text_view.width();
+        let height = self.text_view.height();
+        if width <= 40 || height <= 40 {
             return;
         }
 
-        *self.last_rendered_key.borrow_mut() = current_key.clone();
-        *self.last_rendered_revision.borrow_mut() = current_rev;
+        let metrics = self.text_view.pango_context().metrics(None, None);
+        let pango_scale = gtk::pango::SCALE as f64;
+        let char_w = (metrics.approximate_char_width() as f64 / pango_scale).max(4.0);
+        let line_h = ((metrics.ascent() + metrics.descent()) as f64 / pango_scale).max(10.0);
+        let cell_w = if char_w.is_finite() { char_w } else { 7.8 };
+        let cell_h = if line_h.is_finite() { line_h } else { 18.0 };
 
-        self.buffer.set_text("");
+        let inner_w =
+            (width - self.text_view.left_margin() - self.text_view.right_margin()).max(80);
+        let inner_h =
+            (height - self.text_view.top_margin() - self.text_view.bottom_margin()).max(60);
+        let cols = (((inner_w as f64) / cell_w).floor() as u16).max(20);
+        let rows = (((inner_h as f64) / cell_h).floor() as u16).max(5);
+        let target = (key.clone(), pid, cols, rows);
+
+        if self.render_state.borrow().last_pty_applied.as_ref() != Some(&target)
+            && manager.resize_pty(&key, cols, rows)
+        {
+            self.render_state.borrow_mut().last_pty_applied = Some(target);
+        }
+    }
+
+    /// Actualiza el contenido del `TextBuffer` de forma incremental cuando solo llegan nuevas
+    /// líneas para la misma pestaña, preservando la selección de texto del usuario.
+    pub fn render_logs(&self, manager: &ProcessManager) {
+        self.sync_pty_size(manager);
+
+        let current_key = self.active_key.borrow().clone();
+        let runtime = current_key.as_ref().and_then(|k| manager.runtime(k));
+        let current_rev = runtime.map(|rt| rt.log_revision).unwrap_or(0);
+
+        {
+            let rs = self.render_state.borrow();
+            if rs.key == current_key && rs.revision == current_rev {
+                return;
+            }
+        }
 
         let Some(key) = current_key else {
+            self.buffer.set_text("");
             let mut end = self.buffer.end_iter();
             self.buffer.insert_with_tags_by_name(
                 &mut end,
                 "Selecciona un proyecto para ver la salida de sus terminales.",
                 &["ansi_dim"],
             );
+            let mut rs = self.render_state.borrow_mut();
+            rs.key = None;
+            rs.revision = 0;
+            rs.has_content = false;
+            rs.had_pending = false;
             return;
         };
 
-        let Some(rt) = manager.runtime(&key) else {
+        let Some(rt) = runtime else {
+            self.buffer.set_text("");
             let mut end = self.buffer.end_iter();
             self.buffer.insert_with_tags_by_name(
                 &mut end,
                 "❯ Terminal detenida. Pulsa ▶ Iniciar para lanzar el proceso y ver los logs en vivo.",
                 &["ansi_dim"],
             );
+            let mut rs = self.render_state.borrow_mut();
+            rs.key = Some(key);
+            rs.revision = 0;
+            rs.has_content = false;
+            rs.had_pending = false;
             return;
         };
 
-        let mut had_any = false;
-        let mut iter = self.buffer.end_iter();
-        for line in rt.visible_lines() {
-            if had_any {
-                self.buffer.insert(&mut iter, "\n");
+        let mut rs = self.render_state.borrow_mut();
+        let same_key = rs.key.as_ref() == Some(&key);
+        let delta_committed = rt.total_committed_lines.saturating_sub(rs.committed_lines);
+        let can_incremental = same_key
+            && rs.reset_version == rt.reset_version
+            && rs.has_content
+            && rt.total_committed_lines >= rs.committed_lines
+            && (delta_committed as usize) <= rt.logs.len();
+
+        if can_incremental {
+            // Si había una línea parcial previa (ej. prompt o spinner `\r`), la reemplazamos en sitio.
+            if rs.had_pending {
+                let total_lines = self.buffer.line_count();
+                if total_lines <= 1 {
+                    self.buffer.set_text("");
+                    rs.has_content = false;
+                } else if let Some(mut line_start) = self.buffer.iter_at_line(total_lines - 1) {
+                    line_start.backward_char(); // incluye el '\n' que precedía a la línea parcial
+                    let mut end = self.buffer.end_iter();
+                    self.buffer.delete(&mut line_start, &mut end);
+                }
             }
-            had_any = true;
-            insert_ansi_line(&self.buffer, &mut iter, line);
+
+            let mut iter = self.buffer.end_iter();
+            let skip = rt.logs.len().saturating_sub(delta_committed as usize);
+            for line in rt.logs.iter().skip(skip) {
+                if rs.has_content {
+                    self.buffer.insert(&mut iter, "\n");
+                }
+                rs.has_content = true;
+                insert_ansi_line(&self.buffer, &mut iter, line);
+            }
+
+            let pending = rt.pending_line();
+            if !pending.is_empty() {
+                if rs.has_content {
+                    self.buffer.insert(&mut iter, "\n");
+                }
+                rs.has_content = true;
+                insert_ansi_line(&self.buffer, &mut iter, pending);
+                rs.had_pending = true;
+            } else {
+                rs.had_pending = false;
+            }
+
+            // Recortar líneas sobrantes por arriba para mantener el buffer acotado.
+            let line_count = self.buffer.line_count();
+            if line_count > MAX_RENDERED_LINES {
+                let excess = line_count - MAX_RENDERED_LINES;
+                if let Some(mut cut) = self.buffer.iter_at_line(excess) {
+                    let mut start = self.buffer.start_iter();
+                    self.buffer.delete(&mut start, &mut cut);
+                }
+            }
+        } else {
+            self.buffer.set_text("");
+            let mut had_any = false;
+            let mut iter = self.buffer.end_iter();
+            for line in rt.visible_lines() {
+                if had_any {
+                    self.buffer.insert(&mut iter, "\n");
+                }
+                had_any = true;
+                insert_ansi_line(&self.buffer, &mut iter, line);
+            }
+
+            if !had_any {
+                self.buffer.insert_with_tags_by_name(
+                    &mut iter,
+                    "❯ Sin salida todavía...",
+                    &["ansi_dim"],
+                );
+            }
+
+            rs.has_content = had_any;
+            rs.had_pending = !rt.pending_line().is_empty();
+            if !same_key {
+                rs.last_pty_applied = None;
+            }
         }
 
-        if !had_any {
-            self.buffer.insert_with_tags_by_name(
-                &mut iter,
-                "❯ Sin salida todavía...",
-                &["ansi_dim"],
-            );
-        }
+        rs.key = Some(key);
+        rs.revision = current_rev;
+        rs.reset_version = rt.reset_version;
+        rs.committed_lines = rt.total_committed_lines;
+        drop(rs);
 
         if self.auto_scroll_btn.is_active() {
             let end = self.buffer.end_iter();
@@ -491,8 +629,11 @@ fn insert_ansi_line(buffer: &gtk::TextBuffer, iter: &mut gtk::TextIter, line: &s
                             current_tag = apply_sgr_tag(&line[start..end], current_tag);
                         }
                         i = end + 1;
-                        continue;
+                    } else {
+                        // Secuencia CSI incompleta al final de línea: descartar limpiamente.
+                        i = bytes.len();
                     }
+                    continue;
                 }
                 b']' => {
                     let mut end = i + 2;
@@ -534,27 +675,52 @@ fn apply_sgr_tag<'a>(params: &str, mut current: &'a str) -> &'a str {
     if params.is_empty() {
         return "ansi_default";
     }
-    for part in params.split(';') {
-        current = match part.parse::<u16>().unwrap_or(0) {
-            0 | 39 => "ansi_default",
-            30 => "ansi_30",
-            31 => "ansi_31",
-            32 => "ansi_32",
-            33 => "ansi_33",
-            34 => "ansi_34",
-            35 => "ansi_35",
-            36 => "ansi_36",
-            37 => "ansi_37",
-            90 => "ansi_90",
-            91 => "ansi_91",
-            92 => "ansi_92",
-            93 => "ansi_93",
-            94 => "ansi_94",
-            95 => "ansi_95",
-            96 => "ansi_96",
-            97 => "ansi_97",
-            _ => current,
-        };
+    let parts: Vec<Option<u16>> = params
+        .split(';')
+        .map(|p| {
+            if p.is_empty() {
+                Some(0)
+            } else if p.contains(':') {
+                // Subparámetros SGR modernos (ej. `38:5:196`, `38:2::0:120:255`): ignorar sin resetear.
+                None
+            } else {
+                p.parse::<u16>().ok()
+            }
+        })
+        .collect();
+    let mut idx = 0usize;
+    while idx < parts.len() {
+        match parts[idx] {
+            // Secuencias extendidas 256-color (`38;5;N`, `48;5;N`) y TrueColor (`38;2;R;G;B`, `48;2;R;G;B`):
+            // consumimos sus argumentos para no interpretarlos como códigos estándar o reset.
+            Some(38 | 48) => {
+                match parts.get(idx + 1).copied().flatten() {
+                    Some(5) => idx += 3,
+                    Some(2) => idx += 5,
+                    _ => idx += 1,
+                }
+                continue;
+            }
+            Some(0 | 39) => current = "ansi_default",
+            Some(30) => current = "ansi_30",
+            Some(31) => current = "ansi_31",
+            Some(32) => current = "ansi_32",
+            Some(33) => current = "ansi_33",
+            Some(34) => current = "ansi_34",
+            Some(35) => current = "ansi_35",
+            Some(36) => current = "ansi_36",
+            Some(37) => current = "ansi_37",
+            Some(90) => current = "ansi_90",
+            Some(91) => current = "ansi_91",
+            Some(92) => current = "ansi_92",
+            Some(93) => current = "ansi_93",
+            Some(94) => current = "ansi_94",
+            Some(95) => current = "ansi_95",
+            Some(96) => current = "ansi_96",
+            Some(97) => current = "ansi_97",
+            _ => {}
+        }
+        idx += 1;
     }
     current
 }
@@ -606,4 +772,35 @@ pub fn strip_ansi_codes(input: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sgr_parser_ignores_256_and_truecolor_arguments_cleanly() {
+        // 38;5;31 no debe interpretarse como rojo estándar (ansi_31)
+        assert_eq!(apply_sgr_tag("38;5;31", "ansi_32"), "ansi_32");
+        // 38;2;0;120;255 no debe resetear por el componente R=0
+        assert_eq!(apply_sgr_tag("38;2;0;120;255", "ansi_34"), "ansi_34");
+        // Tras consumir el bloque extendido, un código posterior sí se aplica
+        assert_eq!(
+            apply_sgr_tag("38;2;0;120;255;32", "ansi_default"),
+            "ansi_32"
+        );
+        assert_eq!(apply_sgr_tag("0", "ansi_32"), "ansi_default");
+        // Subparámetros con `:` (ej. 38:5:196) no deben resetear a default
+        assert_eq!(apply_sgr_tag("38:5:196", "ansi_32"), "ansi_32");
+        assert_eq!(
+            apply_sgr_tag("38:2::0:120:255;33", "ansi_default"),
+            "ansi_33"
+        );
+    }
+
+    #[test]
+    fn strip_ansi_removes_csi_and_osc_sequences() {
+        let raw = "\x1b[32mOK\x1b[0m \x1b]0;titulo\x07listo";
+        assert_eq!(strip_ansi_codes(raw), "OK listo");
+    }
 }

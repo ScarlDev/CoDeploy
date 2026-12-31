@@ -140,6 +140,22 @@ const CODEPLOY_CSS: &str = r#"
     font-size: 12px;
     padding: 8px;
 }
+
+.agent-resume-pill {
+    font-family: inherit;
+    font-weight: 600;
+}
+
+.codeploy-switcher-bar {
+    background-color: @headerbar_bg_color;
+    border-bottom: 1px solid alpha(white, 0.08);
+    padding: 4px 12px;
+}
+
+.agent-toolbar-surface {
+    background-color: alpha(white, 0.03);
+    border-bottom: 1px solid alpha(white, 0.08);
+}
 "#;
 
 /// Activa el esquema oscuro oficial de Libadwaita (Adwaita Dark) y carga estilos sutiles

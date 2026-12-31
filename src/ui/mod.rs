@@ -1,33 +1,53 @@
+pub mod agent_panel;
 pub mod console;
 pub mod editor;
+pub mod service_row;
+pub mod sidebar;
 pub mod theme;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
-use std::rc::Rc;
-use std::time::Duration;
+use std::rc::{Rc, Weak};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use adw::prelude::*;
 use gtk4::{self as gtk, gio, glib};
 use libadwaita as adw;
 
 use crate::config;
-use crate::model::{AppConfig, ProjectConfig, ServiceConfig};
-use crate::pty_manager::{ProcessManager, ServiceKey};
-use crate::ui::console::{ConsolePanel, status_dot_css_class, status_pill_info};
+use crate::model::{AppConfig, ProjectConfig};
+use crate::pty_manager::{ProcessManager, ServiceKey, WakeupCallback};
+use crate::terminal_launcher;
+use crate::ui::agent_panel::{AgentPanelController, build_agent_view};
+use crate::ui::console::ConsolePanel;
 use crate::ui::editor::{EditorMode, ProjectDraft, present_project_editor};
+use crate::ui::service_row::build_service_row;
+use crate::ui::sidebar::{build_sidebar_row, count_active_services};
 
 const APP_ID: &str = "dev.codeploy.CoDeploy";
 
 type RefreshSlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
+type WeakRefreshSlot = Weak<RefCell<Option<Rc<dyn Fn()>>>>;
 
 struct AppState {
     config_path: PathBuf,
     config: AppConfig,
-    selected_project_idx: usize,
+    selected_project_id: Option<String>,
     selected_service_id: Option<String>,
     filter_query: String,
     suppress_sidebar_signal: bool,
+}
+
+impl AppState {
+    fn selected_project(&self) -> Option<&ProjectConfig> {
+        if let Some(id) = self.selected_project_id.as_deref()
+            && let Some(project) = self.config.projects.iter().find(|p| p.id == id)
+        {
+            return Some(project);
+        }
+        self.config.projects.first()
+    }
 }
 
 #[derive(Clone)]
@@ -38,18 +58,32 @@ struct UiHandles {
     stop_all_btn: gtk::Button,
     edit_btn: gtk::Button,
     delete_btn: gtk::Button,
-    services_stack: gtk::Stack,
+    switcher_bar: gtk::Box,
+    project_view_stack: adw::ViewStack,
+    main_stack: gtk::Stack,
     services_box: gtk::Box,
+    agent_container: gtk::Box,
     console: ConsolePanel,
 }
 
-pub fn run(config_path: PathBuf) -> glib::ExitCode {
-    let app = adw::Application::builder().application_id(APP_ID).build();
+pub fn run(config_path: PathBuf, is_custom_config: bool) -> glib::ExitCode {
+    let mut builder = adw::Application::builder().application_id(APP_ID);
+    if is_custom_config {
+        builder = builder.flags(gio::ApplicationFlags::NON_UNIQUE);
+    }
+    let app = builder.build();
+
+    app.connect_startup(|_| {
+        gtk::Window::set_default_icon_name(APP_ID);
+        theme::init_gnome_dark_theme();
+    });
 
     let cfg_path = config_path;
     app.connect_activate(move |app| {
-        gtk::Window::set_default_icon_name(APP_ID);
-        theme::init_gnome_dark_theme();
+        if let Some(existing) = app.active_window() {
+            existing.present();
+            return;
+        }
         build_main_window(app, cfg_path.clone());
     });
 
@@ -63,6 +97,7 @@ fn build_main_window(app: &adw::Application, config_path: PathBuf) {
         Err(err) => (AppConfig::default(), Some(err.to_string())),
     };
 
+    let first_project_id = initial_config.projects.first().map(|p| p.id.clone());
     let first_service_id = initial_config
         .projects
         .first()
@@ -72,13 +107,14 @@ fn build_main_window(app: &adw::Application, config_path: PathBuf) {
     let state = Rc::new(RefCell::new(AppState {
         config_path: config_path.clone(),
         config: initial_config,
-        selected_project_idx: 0,
+        selected_project_id: first_project_id,
         selected_service_id: first_service_id,
         filter_query: String::new(),
         suppress_sidebar_signal: false,
     }));
 
     let manager = Rc::new(RefCell::new(ProcessManager::new()));
+    let agent_controller = Rc::new(RefCell::new(AgentPanelController::new()));
 
     let toast_overlay = adw::ToastOverlay::new();
     let window = adw::ApplicationWindow::builder()
@@ -199,9 +235,24 @@ fn build_main_window(app: &adw::Application, config_path: PathBuf) {
     content_header.pack_end(&edit_btn);
     content_toolbar.add_top_bar(&content_header);
 
-    // Panel superior: lista de servicios o StatusPage vacío.
-    let services_stack = gtk::Stack::new();
-    services_stack.set_transition_type(gtk::StackTransitionType::Crossfade);
+    // Pestañas nativas Libadwaita para alternar sin scroll entre Servicios y Agente IA.
+    let project_view_stack = adw::ViewStack::new();
+    let view_switcher = adw::ViewSwitcher::builder()
+        .stack(&project_view_stack)
+        .policy(adw::ViewSwitcherPolicy::Wide)
+        .halign(gtk::Align::Center)
+        .build();
+
+    let switcher_bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    switcher_bar.set_halign(gtk::Align::Fill);
+    switcher_bar.add_css_class("codeploy-switcher-bar");
+    view_switcher.set_hexpand(true);
+    switcher_bar.append(&view_switcher);
+    content_toolbar.add_top_bar(&switcher_bar);
+
+    // Stack raíz del área de contenido: estado vacío vs proyecto activo con pestañas.
+    let main_stack = gtk::Stack::new();
+    main_stack.set_transition_type(gtk::StackTransitionType::Crossfade);
 
     let empty_status = adw::StatusPage::builder()
         .icon_name("utilities-terminal-symbolic")
@@ -216,8 +267,9 @@ fn build_main_window(app: &adw::Application, config_path: PathBuf) {
         .css_classes(["pill", "suggested-action"])
         .build();
     empty_status.set_child(Some(&empty_create_btn));
-    services_stack.add_named(&empty_status, Some("empty"));
+    main_stack.add_named(&empty_status, Some("empty"));
 
+    // Pestaña 1: Servicios + Consola PTY integrada.
     let services_box = gtk::Box::new(gtk::Orientation::Vertical, 16);
     services_box.set_margin_top(18);
     services_box.set_margin_bottom(18);
@@ -234,16 +286,18 @@ fn build_main_window(app: &adw::Application, config_path: PathBuf) {
         .hscrollbar_policy(gtk::PolicyType::Never)
         .child(&services_clamp)
         .build();
-    services_stack.add_named(&services_scroll, Some("services"));
 
     // Panel inferior: consola PTY integrada.
-    let refresh_slot: RefreshSlot = Rc::new(RefCell::new(None));
+    let services_refresh_slot: RefreshSlot = Rc::new(RefCell::new(None));
+    let runtime_refresh_slot: RefreshSlot = Rc::new(RefCell::new(None));
     let on_select_service: Rc<dyn Fn(String)> = {
         let st = state.clone();
-        let rs = refresh_slot.clone();
+        let rs: WeakRefreshSlot = Rc::downgrade(&services_refresh_slot);
         Rc::new(move |service_id: String| {
             st.borrow_mut().selected_service_id = Some(service_id);
-            if let Some(f) = rs.borrow().as_ref() {
+            if let Some(slot) = rs.upgrade()
+                && let Some(f) = slot.borrow().as_ref().cloned()
+            {
                 f();
             }
         })
@@ -263,11 +317,29 @@ fn build_main_window(app: &adw::Application, config_path: PathBuf) {
         .resize_end_child(true)
         .shrink_start_child(false)
         .shrink_end_child(false)
-        .start_child(&services_stack)
+        .start_child(&services_scroll)
         .end_child(&console.root)
         .build();
 
-    content_toolbar.set_content(Some(&paned));
+    project_view_stack.add_titled_with_icon(
+        &paned,
+        Some("services"),
+        "Servicios",
+        "utilities-terminal-symbolic",
+    );
+
+    // Pestaña 2: Agente IA (altura completa dedicada, sin scroll para acciones).
+    let agent_container = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    agent_container.set_vexpand(true);
+    project_view_stack.add_titled_with_icon(
+        &agent_container,
+        Some("agent"),
+        "Agente IA",
+        "chat-message-new-symbolic",
+    );
+
+    main_stack.add_named(&project_view_stack, Some("project"));
+    content_toolbar.set_content(Some(&main_stack));
 
     let content_page = adw::NavigationPage::builder()
         .title("Proyecto")
@@ -291,41 +363,30 @@ fn build_main_window(app: &adw::Application, config_path: PathBuf) {
         stop_all_btn: stop_all_btn.clone(),
         edit_btn: edit_btn.clone(),
         delete_btn: delete_btn.clone(),
-        services_stack,
+        switcher_bar,
+        project_view_stack: project_view_stack.clone(),
+        main_stack,
         services_box,
+        agent_container,
         console: console.clone(),
     };
 
-    // Función central que sincroniza sidebar, panel de servicios y pestañas de consola.
-    let refresh_ui: Rc<dyn Fn()> = {
+    // 1. Refresco selectivo del sidebar (buscador, cambios de estado o CRUD de proyectos).
+    let refresh_sidebar: Rc<dyn Fn()> = {
         let state = state.clone();
         let manager = manager.clone();
         let handles = handles.clone();
-        let show_toast = show_toast.clone();
-        let on_select_service = on_select_service.clone();
-        let refresh_slot_inner = refresh_slot.clone();
 
         Rc::new(move || {
-            let trigger_refresh: Rc<dyn Fn()> = {
-                let rs = refresh_slot_inner.clone();
-                Rc::new(move || {
-                    if let Some(f) = rs.borrow().as_ref() {
-                        f();
-                    }
-                })
-            };
-
-            let (projects, selected_idx, selected_sid, filter) = {
+            let (projects, selected_id, filter) = {
                 let st = state.borrow();
                 (
                     st.config.projects.clone(),
-                    st.selected_project_idx,
-                    st.selected_service_id.clone(),
+                    st.selected_project().map(|p| p.id.clone()),
                     st.filter_query.trim().to_lowercase(),
                 )
             };
 
-            // 1. Reconstruir lista del sidebar nativo.
             state.borrow_mut().suppress_sidebar_signal = true;
             while let Some(child) = handles.sidebar_list.first_child() {
                 handles.sidebar_list.remove(&child);
@@ -334,7 +395,7 @@ fn build_main_window(app: &adw::Application, config_path: PathBuf) {
             let mut row_to_select: Option<gtk::ListBoxRow> = None;
             {
                 let mgr = manager.borrow();
-                for (idx, project) in projects.iter().enumerate() {
+                for project in &projects {
                     if !filter.is_empty()
                         && !project.name.to_lowercase().contains(&filter)
                         && !project.description.to_lowercase().contains(&filter)
@@ -344,8 +405,8 @@ fn build_main_window(app: &adw::Application, config_path: PathBuf) {
 
                     let active_count = count_active_services(&mgr, project);
                     let total_count = project.services.len();
-                    let row = build_sidebar_row(idx, project, active_count, total_count);
-                    if idx == selected_idx {
+                    let row = build_sidebar_row(project, active_count, total_count);
+                    if selected_id.as_deref() == Some(project.id.as_str()) {
                         row_to_select = Some(row.clone());
                     }
                     handles.sidebar_list.append(&row);
@@ -355,25 +416,109 @@ fn build_main_window(app: &adw::Application, config_path: PathBuf) {
                 handles.sidebar_list.select_row(Some(&row));
             }
             state.borrow_mut().suppress_sidebar_signal = false;
+        })
+    };
 
-            // 2. Actualizar cabecera + tarjetas de servicios del proyecto seleccionado.
-            let selected_project = projects.get(selected_idx);
+    // 2. Refresco selectivo del panel de Agente IA (sin reconstruir sidebar, servicios ni consola).
+    let agent_refresh_slot: RefreshSlot = Rc::new(RefCell::new(None));
+    let refresh_agent_panel: Rc<dyn Fn()> = {
+        let state = state.clone();
+        let agent_controller = agent_controller.clone();
+        let handles = handles.clone();
+        let show_toast = show_toast.clone();
+        let agent_slot_weak: WeakRefreshSlot = Rc::downgrade(&agent_refresh_slot);
+
+        Rc::new(move || {
+            let trigger_agent_refresh: Rc<dyn Fn()> = {
+                let slot_weak = agent_slot_weak.clone();
+                Rc::new(move || {
+                    if let Some(slot) = slot_weak.upgrade()
+                        && let Some(f) = slot.borrow().as_ref().cloned()
+                    {
+                        f();
+                    }
+                })
+            };
+
+            let selected_project = {
+                let st = state.borrow();
+                st.selected_project().cloned()
+            };
+
+            while let Some(child) = handles.agent_container.first_child() {
+                handles.agent_container.remove(&child);
+            }
+
+            if let Some(project) = selected_project.as_ref() {
+                let agent_tab_visible = handles
+                    .project_view_stack
+                    .visible_child_name()
+                    .is_some_and(|name| name == "agent");
+                let agent_view = build_agent_view(
+                    project,
+                    agent_controller.clone(),
+                    agent_tab_visible,
+                    trigger_agent_refresh,
+                    show_toast.clone(),
+                );
+                handles.agent_container.append(&agent_view);
+            }
+        })
+    };
+    *agent_refresh_slot.borrow_mut() = Some(refresh_agent_panel.clone());
+
+    // 3. Refresco de servicios, cabecera y pestañas de consola (sin tocar Agente IA).
+    let refresh_services_and_console: Rc<dyn Fn()> = {
+        let state = state.clone();
+        let manager = manager.clone();
+        let handles = handles.clone();
+        let show_toast = show_toast.clone();
+        let on_select_service = on_select_service.clone();
+        let runtime_slot_weak: WeakRefreshSlot = Rc::downgrade(&runtime_refresh_slot);
+
+        Rc::new(move || {
+            let trigger_runtime_refresh: Rc<dyn Fn()> = {
+                let rs = runtime_slot_weak.clone();
+                Rc::new(move || {
+                    if let Some(slot) = rs.upgrade()
+                        && let Some(f) = slot.borrow().as_ref().cloned()
+                    {
+                        f();
+                    }
+                })
+            };
+
+            let (selected_project, selected_sid) = {
+                let st = state.borrow();
+                (
+                    st.selected_project().cloned(),
+                    st.selected_service_id.clone(),
+                )
+            };
 
             while let Some(child) = handles.services_box.first_child() {
                 handles.services_box.remove(&child);
             }
 
-            if let Some(project) = selected_project {
-                handles.services_stack.set_visible_child_name("services");
+            if let Some(project) = selected_project.as_ref() {
+                handles.main_stack.set_visible_child_name("project");
+                handles.switcher_bar.set_visible(true);
                 handles.content_title.set_title(&project.name);
                 handles.content_title.set_subtitle(&project.description);
 
                 let active_count = count_active_services(&manager.borrow(), project);
                 let total_count = project.services.len();
+                let has_inactive_auto_start = {
+                    let mgr = manager.borrow();
+                    project.services.iter().any(|svc| {
+                        svc.auto_start
+                            && !mgr
+                                .status(&ServiceKey::new(&project.id, &svc.id))
+                                .is_active()
+                    })
+                };
 
-                handles
-                    .start_all_btn
-                    .set_visible(active_count < total_count);
+                handles.start_all_btn.set_visible(has_inactive_auto_start);
                 handles.stop_all_btn.set_visible(active_count > 0);
                 handles.edit_btn.set_visible(true);
                 handles.delete_btn.set_visible(true);
@@ -392,14 +537,15 @@ fn build_main_window(app: &adw::Application, config_path: PathBuf) {
                         selected_sid.as_deref(),
                         manager.clone(),
                         on_select_service.clone(),
-                        trigger_refresh.clone(),
+                        trigger_runtime_refresh.clone(),
                         show_toast.clone(),
                     );
                     group.add(&row);
                 }
                 handles.services_box.append(&group);
             } else {
-                handles.services_stack.set_visible_child_name("empty");
+                handles.main_stack.set_visible_child_name("empty");
+                handles.switcher_bar.set_visible(false);
                 handles.content_title.set_title("CoDeploy");
                 handles.content_title.set_subtitle("");
                 handles.start_all_btn.set_visible(false);
@@ -408,22 +554,55 @@ fn build_main_window(app: &adw::Application, config_path: PathBuf) {
                 handles.delete_btn.set_visible(false);
             }
 
-            // 3. Sincronizar pestañas y logs de consola.
             handles.console.refresh_tabs_and_controls(
-                selected_project,
+                selected_project.as_ref(),
                 selected_sid.as_deref(),
                 &manager.borrow(),
-                on_select_service.clone(),
             );
         })
     };
 
-    *refresh_slot.borrow_mut() = Some(refresh_ui.clone());
+    // 4. Refresco de estado de ejecución (sidebar + servicios/consola, sin tocar Agente IA).
+    let refresh_runtime: Rc<dyn Fn()> = {
+        let sidebar = refresh_sidebar.clone();
+        let services = refresh_services_and_console.clone();
+        Rc::new(move || {
+            sidebar();
+            services();
+        })
+    };
+
+    // 5. Refresco completo (cambio de proyecto, CRUD o recarga de configuración).
+    let refresh_ui: Rc<dyn Fn()> = {
+        let runtime = refresh_runtime.clone();
+        let agent = refresh_agent_panel.clone();
+        Rc::new(move || {
+            runtime();
+            agent();
+        })
+    };
+
+    *services_refresh_slot.borrow_mut() = Some(refresh_services_and_console.clone());
+    *runtime_refresh_slot.borrow_mut() = Some(refresh_runtime.clone());
+
+    // Cargar sesiones de agente bajo demanda al cambiar a la pestaña "Agente IA" (sin tocar servicios).
+    {
+        let refresh_agent = refresh_agent_panel.clone();
+        project_view_stack.connect_visible_child_name_notify(move |stack| {
+            if stack
+                .visible_child_name()
+                .is_some_and(|name| name == "agent")
+            {
+                refresh_agent();
+            }
+        });
+    }
 
     // Callback al guardar desde el diálogo editor.
     let on_editor_save: Rc<dyn Fn(EditorMode, ProjectConfig)> = {
         let st = state.clone();
         let mgr = manager.clone();
+        let agent_ctrl = agent_controller.clone();
         let refresh = refresh_ui.clone();
         let toast = show_toast.clone();
 
@@ -434,27 +613,28 @@ fn build_main_window(app: &adw::Application, config_path: PathBuf) {
                     EditorMode::New => {
                         s.config.projects.push(project);
                         s.config.normalize_ids();
-                        let new_idx = s.config.projects.len().saturating_sub(1);
-                        s.selected_project_idx = new_idx;
-                        s.selected_service_id = s.config.projects[new_idx]
-                            .services
-                            .first()
-                            .map(|svc| svc.id.clone());
+                        if let Some((pid, sid)) = s.config.projects.last().map(|created| {
+                            (
+                                created.id.clone(),
+                                created.services.first().map(|svc| svc.id.clone()),
+                            )
+                        }) {
+                            s.selected_project_id = Some(pid);
+                            s.selected_service_id = sid;
+                        }
                         "Proyecto creado y guardado."
                     }
-                    EditorMode::Edit(idx) => {
-                        if let Some(existing) = s.config.projects.get(idx).cloned() {
-                            for old_svc in &existing.services {
-                                let still_exists =
-                                    project.services.iter().any(|svc| svc.id == old_svc.id);
-                                if !still_exists {
-                                    mgr.borrow_mut()
-                                        .stop_service(&ServiceKey::new(&existing.id, &old_svc.id));
-                                }
-                            }
+                    EditorMode::Edit(target_project_id) => {
+                        if let Some(idx) = s
+                            .config
+                            .projects
+                            .iter()
+                            .position(|p| p.id == target_project_id)
+                        {
                             s.config.projects[idx] = project;
                             s.config.normalize_ids();
-                            s.selected_project_idx = idx;
+                            mgr.borrow_mut().prune_missing(&s.config);
+                            s.selected_project_id = Some(s.config.projects[idx].id.clone());
                             let sid_ok = s.selected_service_id.as_deref().is_some_and(|id| {
                                 s.config.projects[idx]
                                     .services
@@ -481,6 +661,7 @@ fn build_main_window(app: &adw::Application, config_path: PathBuf) {
                 Ok(()) => toast(msg),
                 Err(err) => toast(&err.to_string()),
             }
+            agent_ctrl.borrow_mut().invalidate();
             refresh();
         })
     };
@@ -513,17 +694,14 @@ fn build_main_window(app: &adw::Application, config_path: PathBuf) {
         let win = window.clone();
         let save_cb = on_editor_save.clone();
         edit_btn.connect_clicked(move |_| {
-            let (idx, project) = {
+            let project = {
                 let s = st.borrow();
-                (
-                    s.selected_project_idx,
-                    s.config.projects.get(s.selected_project_idx).cloned(),
-                )
+                s.selected_project().cloned()
             };
             if let Some(project) = project {
                 present_project_editor(
                     &win,
-                    EditorMode::Edit(idx),
+                    EditorMode::Edit(project.id.clone()),
                     ProjectDraft::from_config(&project),
                     save_cb.clone(),
                 );
@@ -535,21 +713,20 @@ fn build_main_window(app: &adw::Application, config_path: PathBuf) {
     {
         let st = state.clone();
         let mgr = manager.clone();
+        let agent_ctrl = agent_controller.clone();
         let win = window.clone();
         let refresh = refresh_ui.clone();
         let toast = show_toast.clone();
 
         delete_btn.connect_clicked(move |_| {
-            let (idx, project) = {
+            let project = {
                 let s = st.borrow();
-                (
-                    s.selected_project_idx,
-                    s.config.projects.get(s.selected_project_idx).cloned(),
-                )
+                s.selected_project().cloned()
             };
             let Some(project) = project else {
                 return;
             };
+            let target_project_id = project.id.clone();
 
             let alert = adw::AlertDialog::new(
                 Some("¿Eliminar proyecto?"),
@@ -565,24 +742,35 @@ fn build_main_window(app: &adw::Application, config_path: PathBuf) {
 
             let st_cb = st.clone();
             let mgr_cb = mgr.clone();
+            let agent_cb = agent_ctrl.clone();
             let refresh_cb = refresh.clone();
             let toast_cb = toast.clone();
             alert.choose(&win, None::<&gio::Cancellable>, move |response| {
                 if response == "delete" {
                     let removed_name = {
                         let mut s = st_cb.borrow_mut();
-                        if let Some(proj) = s.config.projects.get(idx).cloned() {
-                            mgr_cb.borrow_mut().stop_project(&proj);
-                            s.config.projects.remove(idx);
-                            if s.selected_project_idx >= s.config.projects.len() {
-                                s.selected_project_idx = s.config.projects.len().saturating_sub(1);
-                            }
-                            s.selected_service_id = s
+                        if let Some(pos) = s
+                            .config
+                            .projects
+                            .iter()
+                            .position(|p| p.id == target_project_id)
+                        {
+                            let proj = s.config.projects.remove(pos);
+                            mgr_cb.borrow_mut().remove_project_runtimes(&proj.id);
+                            let next_idx = pos.min(s.config.projects.len().saturating_sub(1));
+                            let (next_pid, next_sid) = s
                                 .config
                                 .projects
-                                .get(s.selected_project_idx)
-                                .and_then(|p| p.services.first())
-                                .map(|svc| svc.id.clone());
+                                .get(next_idx)
+                                .map(|p| {
+                                    (
+                                        Some(p.id.clone()),
+                                        p.services.first().map(|svc| svc.id.clone()),
+                                    )
+                                })
+                                .unwrap_or((None, None));
+                            s.selected_project_id = next_pid;
+                            s.selected_service_id = next_sid;
                             Some(proj.name)
                         } else {
                             None
@@ -597,6 +785,7 @@ fn build_main_window(app: &adw::Application, config_path: PathBuf) {
                             Ok(()) => toast_cb(&format!("Proyecto '{name}' eliminado.")),
                             Err(err) => toast_cb(&err.to_string()),
                         }
+                        agent_cb.borrow_mut().invalidate();
                         refresh_cb();
                     }
                 }
@@ -608,11 +797,11 @@ fn build_main_window(app: &adw::Application, config_path: PathBuf) {
     {
         let st = state.clone();
         let mgr = manager.clone();
-        let refresh = refresh_ui.clone();
+        let refresh = refresh_runtime.clone();
         start_all_btn.connect_clicked(move |_| {
             let project = {
                 let s = st.borrow();
-                s.config.projects.get(s.selected_project_idx).cloned()
+                s.selected_project().cloned()
             };
             if let Some(project) = project {
                 mgr.borrow_mut().start_project(&project);
@@ -623,11 +812,11 @@ fn build_main_window(app: &adw::Application, config_path: PathBuf) {
     {
         let st = state.clone();
         let mgr = manager.clone();
-        let refresh = refresh_ui.clone();
+        let refresh = refresh_runtime.clone();
         stop_all_btn.connect_clicked(move |_| {
             let project = {
                 let s = st.borrow();
-                s.config.projects.get(s.selected_project_idx).cloned()
+                s.selected_project().cloned()
             };
             if let Some(project) = project {
                 mgr.borrow_mut().stop_project(&project);
@@ -647,26 +836,30 @@ fn build_main_window(app: &adw::Application, config_path: PathBuf) {
             let Some(row) = row else {
                 return;
             };
-            if let Ok(idx) = row.widget_name().parse::<usize>() {
-                {
+            let proj_id = row.widget_name().to_string();
+            if !proj_id.is_empty() {
+                let changed = {
                     let mut s = st.borrow_mut();
-                    s.selected_project_idx = idx;
-                    s.selected_service_id = s
-                        .config
-                        .projects
-                        .get(idx)
-                        .and_then(|p| p.services.first())
-                        .map(|svc| svc.id.clone());
+                    if let Some(proj) = s.config.projects.iter().find(|p| p.id == proj_id) {
+                        let first_sid = proj.services.first().map(|svc| svc.id.clone());
+                        s.selected_project_id = Some(proj_id);
+                        s.selected_service_id = first_sid;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if changed {
+                    refresh();
                 }
-                refresh();
             }
         });
     }
 
-    // Buscador del sidebar.
+    // Buscador del sidebar (solo reconstruye la lista del sidebar).
     {
         let st = state.clone();
-        let refresh = refresh_ui.clone();
+        let refresh = refresh_sidebar.clone();
         search_entry.connect_search_changed(move |entry| {
             st.borrow_mut().filter_query = entry.text().to_string();
             refresh();
@@ -688,6 +881,8 @@ fn build_main_window(app: &adw::Application, config_path: PathBuf) {
 
         let reload_action = gio::SimpleAction::new("reload-config", None);
         let st = state.clone();
+        let mgr = manager.clone();
+        let agent_ctrl = agent_controller.clone();
         let refresh = refresh_ui.clone();
         let toast = show_toast.clone();
         reload_action.connect_activate(move |_, _| {
@@ -697,10 +892,22 @@ fn build_main_window(app: &adw::Application, config_path: PathBuf) {
                     {
                         let mut s = st.borrow_mut();
                         s.config = cfg;
-                        if s.selected_project_idx >= s.config.projects.len() {
-                            s.selected_project_idx = 0;
+                        mgr.borrow_mut().prune_missing(&s.config);
+                        let active_project_id = s.selected_project().map(|p| p.id.clone());
+                        s.selected_project_id = active_project_id;
+                        let sid_valid = s.selected_project().is_some_and(|p| {
+                            s.selected_service_id
+                                .as_deref()
+                                .is_some_and(|id| p.services.iter().any(|svc| svc.id == id))
+                        });
+                        if !sid_valid {
+                            s.selected_service_id = s
+                                .selected_project()
+                                .and_then(|p| p.services.first())
+                                .map(|svc| svc.id.clone());
                         }
                     }
+                    agent_ctrl.borrow_mut().invalidate();
                     toast("Configuración recargada.");
                     refresh();
                 }
@@ -711,7 +918,7 @@ fn build_main_window(app: &adw::Application, config_path: PathBuf) {
 
         let stop_everything_action = gio::SimpleAction::new("stop-everything", None);
         let mgr = manager.clone();
-        let refresh = refresh_ui.clone();
+        let refresh = refresh_runtime.clone();
         let toast = show_toast.clone();
         stop_everything_action.connect_activate(move |_, _| {
             mgr.borrow_mut().stop_all();
@@ -721,29 +928,121 @@ fn build_main_window(app: &adw::Application, config_path: PathBuf) {
         window.add_action(&stop_everything_action);
     }
 
-    // Detener limpiamente todos los procesos PTY al cerrar la ventana.
+    // Detener limpiamente todos los procesos PTY al cerrar la ventana y liberar ciclos.
+    let window_closed = Rc::new(Cell::new(false));
     {
         let mgr = manager.clone();
+        let services_slot = services_refresh_slot.clone();
+        let runtime_slot = runtime_refresh_slot.clone();
+        let agent_slot = agent_refresh_slot.clone();
+        let closed = window_closed.clone();
+        let app_ref = app.clone();
         window.connect_close_request(move |_| {
-            mgr.borrow_mut().stop_all();
+            closed.set(true);
+            *services_slot.borrow_mut() = None;
+            *runtime_slot.borrow_mut() = None;
+            *agent_slot.borrow_mut() = None;
+            app_ref.remove_action("poll-events");
+            mgr.borrow_mut().stop_all_blocking();
+            terminal_launcher::reap_spawned_terminals();
             glib::Propagation::Proceed
         });
     }
 
-    // Sondeo ligero (50ms) del canal de eventos PTY -> actualiza solo cuando hay cambios reales.
+    // Despertar reactivo sin polling: los hilos de fondo (PTY y Agentes CLI) coalescen
+    // notificaciones en una sola activación de `app.poll-events` en el hilo principal de GTK.
+    let wakeup_pending = Arc::new(AtomicBool::new(false));
     {
+        let poll_action = gio::SimpleAction::new("poll-events", None);
         let mgr = manager.clone();
-        let refresh = refresh_ui.clone();
+        let agent_ctrl = agent_controller.clone();
+        let refresh_sb = refresh_sidebar.clone();
+        let refresh_svc = refresh_services_and_console.clone();
+        let refresh_ag = refresh_agent_panel.clone();
         let console_ref = console.clone();
-        glib::timeout_add_local(Duration::from_millis(50), move || {
-            let (status_changed, logs_changed) = mgr.borrow_mut().poll_events_detailed();
+        let closed = window_closed.clone();
+        let pending = Arc::clone(&wakeup_pending);
+
+        poll_action.connect_activate(move |_, _| {
+            pending.store(false, Ordering::Release);
+            if closed.get() {
+                return;
+            }
+            let (status_changed, logs_changed, has_more) = mgr.borrow_mut().poll_events_detailed();
+            let agent_changed = agent_ctrl.borrow_mut().poll();
+
             if status_changed {
-                refresh();
+                refresh_sb();
+                refresh_svc();
             } else if logs_changed {
                 console_ref.render_logs(&mgr.borrow());
             }
-            glib::ControlFlow::Continue
+
+            if agent_changed {
+                refresh_ag();
+            }
+
+            if has_more && !pending.swap(true, Ordering::AcqRel) {
+                glib::MainContext::default().invoke(move || {
+                    if let Some(app) = gio::Application::default() {
+                        app.activate_action("poll-events", None);
+                    }
+                });
+            }
         });
+        app.add_action(&poll_action);
+    }
+
+    let wakeup_cb: WakeupCallback = {
+        let pending = Arc::clone(&wakeup_pending);
+        Arc::new(move || {
+            if !pending.swap(true, Ordering::AcqRel) {
+                glib::MainContext::default().invoke(move || {
+                    if let Some(app) = gio::Application::default() {
+                        app.activate_action("poll-events", None);
+                    }
+                });
+            }
+        })
+    };
+    manager.borrow_mut().set_wakeup_callback(wakeup_cb.clone());
+    agent_controller.borrow_mut().set_wakeup_callback(wakeup_cb);
+
+    // Sincronizar dimensiones del PTY al cambiar el divisor o el tamaño de la ventana.
+    let schedule_pty_resize: Rc<dyn Fn()> = {
+        let console_ref = console.clone();
+        let mgr = manager.clone();
+        let closed = window_closed.clone();
+        Rc::new(move || {
+            let console_idle = console_ref.clone();
+            let mgr_idle = mgr.clone();
+            let closed_idle = closed.clone();
+            glib::idle_add_local_once(move || {
+                if !closed_idle.get() {
+                    console_idle.sync_pty_size(&mgr_idle.borrow());
+                }
+            });
+        })
+    };
+    {
+        let cb = schedule_pty_resize.clone();
+        paned.connect_position_notify(move |_| cb());
+    }
+    {
+        let cb = schedule_pty_resize.clone();
+        window.connect_default_width_notify(move |_| cb());
+    }
+    {
+        let cb = schedule_pty_resize.clone();
+        window.connect_default_height_notify(move |_| cb());
+    }
+    {
+        let cb = schedule_pty_resize.clone();
+        window.connect_maximized_notify(move |_| cb());
+    }
+    {
+        let cb = schedule_pty_resize;
+        window.connect_fullscreened_notify(move |_| cb());
     }
 
     refresh_ui();
@@ -752,321 +1051,4 @@ fn build_main_window(app: &adw::Application, config_path: PathBuf) {
     }
 
     window.present();
-}
-
-fn count_active_services(manager: &ProcessManager, project: &ProjectConfig) -> usize {
-    project
-        .services
-        .iter()
-        .filter(|svc| {
-            manager
-                .status(&ServiceKey::new(&project.id, &svc.id))
-                .is_active()
-        })
-        .count()
-}
-
-fn build_sidebar_row(
-    idx: usize,
-    project: &ProjectConfig,
-    active_count: usize,
-    total_count: usize,
-) -> gtk::ListBoxRow {
-    let row = gtk::ListBoxRow::new();
-    row.set_widget_name(&idx.to_string());
-
-    let hbox = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-    hbox.set_margin_top(8);
-    hbox.set_margin_bottom(8);
-    hbox.set_margin_start(6);
-    hbox.set_margin_end(6);
-
-    let dot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    dot.set_valign(gtk::Align::Center);
-    dot.add_css_class("status-dot");
-    dot.add_css_class(if active_count > 0 {
-        "status-dot-running"
-    } else {
-        "status-dot-idle"
-    });
-    hbox.append(&dot);
-
-    let text_col = gtk::Box::new(gtk::Orientation::Vertical, 2);
-    text_col.set_hexpand(true);
-
-    let title = gtk::Label::builder()
-        .label(&project.name)
-        .xalign(0.0)
-        .ellipsize(gtk::pango::EllipsizeMode::End)
-        .css_classes(["heading"])
-        .build();
-    text_col.append(&title);
-
-    if !project.description.is_empty() {
-        let sub = gtk::Label::builder()
-            .label(&project.description)
-            .xalign(0.0)
-            .ellipsize(gtk::pango::EllipsizeMode::End)
-            .css_classes(["dim-label", "caption"])
-            .build();
-        text_col.append(&sub);
-    }
-    hbox.append(&text_col);
-
-    let badge = gtk::Label::builder()
-        .label(format!("{active_count}/{total_count}"))
-        .valign(gtk::Align::Center)
-        .css_classes(if active_count > 0 {
-            vec!["sidebar-counter", "sidebar-counter-active"]
-        } else {
-            vec!["sidebar-counter"]
-        })
-        .build();
-    hbox.append(&badge);
-
-    row.set_child(Some(&hbox));
-    row
-}
-
-fn build_service_row(
-    project_id: &str,
-    service: &ServiceConfig,
-    selected_service_id: Option<&str>,
-    manager: Rc<RefCell<ProcessManager>>,
-    on_select_service: Rc<dyn Fn(String)>,
-    on_refresh: Rc<dyn Fn()>,
-    on_notify: Rc<dyn Fn(&str)>,
-) -> gtk::ListBoxRow {
-    let key = ServiceKey::new(project_id, &service.id);
-    let status = manager.borrow().status(&key);
-    let is_active = status.is_active();
-    let (pill_css, pill_text) = status_pill_info(&status);
-    let is_selected_console = selected_service_id == Some(service.id.as_str());
-
-    let row = gtk::ListBoxRow::builder().activatable(false).build();
-
-    let outer = gtk::Box::new(gtk::Orientation::Vertical, 8);
-    outer.set_margin_top(12);
-    outer.set_margin_bottom(12);
-    outer.set_margin_start(14);
-    outer.set_margin_end(14);
-
-    // Fila superior: punto de estado + nombre + píldoras + botones nativos.
-    let top_row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-
-    let dot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    dot.set_valign(gtk::Align::Center);
-    dot.add_css_class("status-dot");
-    dot.add_css_class(status_dot_css_class(&status));
-    top_row.append(&dot);
-
-    let title_label = gtk::Label::builder()
-        .label(&service.name)
-        .xalign(0.0)
-        .css_classes(["title-4"])
-        .build();
-    top_row.append(&title_label);
-
-    let status_pill = gtk::Label::builder()
-        .label(&pill_text)
-        .valign(gtk::Align::Center)
-        .css_classes(["status-pill", pill_css])
-        .build();
-    top_row.append(&status_pill);
-
-    if service.delay_ms > 0 {
-        let delay_pill = gtk::Label::builder()
-            .label(format!("+{}ms", service.delay_ms))
-            .valign(gtk::Align::Center)
-            .css_classes(["meta-pill", "meta-pill-accent"])
-            .build();
-        top_row.append(&delay_pill);
-    }
-
-    if let Some(port) = service.wait_for_port {
-        let port_pill = gtk::Label::builder()
-            .label(format!("espera :{port}"))
-            .tooltip_text(format!(
-                "Al iniciar el proyecto completo, espera a que el puerto local {port} esté abierto"
-            ))
-            .valign(gtk::Align::Center)
-            .css_classes(["meta-pill", "meta-pill-accent"])
-            .build();
-        top_row.append(&port_pill);
-    }
-
-    if !service.env.is_empty() {
-        let env_pill = gtk::Label::builder()
-            .label(format!("ENV {}", service.env.len()))
-            .valign(gtk::Align::Center)
-            .css_classes(["meta-pill"])
-            .build();
-        top_row.append(&env_pill);
-    }
-
-    if !service.auto_start {
-        let manual_pill = gtk::Label::builder()
-            .label("manual")
-            .valign(gtk::Align::Center)
-            .css_classes(["meta-pill"])
-            .build();
-        top_row.append(&manual_pill);
-    }
-
-    let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    spacer.set_hexpand(true);
-    top_row.append(&spacer);
-
-    // Acciones del servicio (con íconos simbólicos nativos de GNOME).
-    if is_active {
-        let stop_btn = gtk::Button::builder()
-            .icon_name("media-playback-stop-symbolic")
-            .tooltip_text("Detener servicio")
-            .css_classes(["destructive-action", "circular"])
-            .build();
-        {
-            let mgr = manager.clone();
-            let k = key.clone();
-            let refresh = on_refresh.clone();
-            stop_btn.connect_clicked(move |_| {
-                mgr.borrow_mut().stop_service(&k);
-                refresh();
-            });
-        }
-
-        let restart_btn = gtk::Button::builder()
-            .icon_name("view-refresh-symbolic")
-            .tooltip_text("Reiniciar servicio")
-            .css_classes(["circular"])
-            .build();
-        {
-            let mgr = manager.clone();
-            let pid = project_id.to_string();
-            let svc = service.clone();
-            let sel = on_select_service.clone();
-            let refresh = on_refresh.clone();
-            restart_btn.connect_clicked(move |_| {
-                mgr.borrow_mut().restart_service(&pid, &svc);
-                sel(svc.id.clone());
-                refresh();
-            });
-        }
-
-        top_row.append(&stop_btn);
-        top_row.append(&restart_btn);
-    } else {
-        let start_btn = gtk::Button::builder()
-            .icon_name("media-playback-start-symbolic")
-            .tooltip_text("Iniciar servicio")
-            .css_classes(["suggested-action", "circular"])
-            .build();
-        {
-            let mgr = manager.clone();
-            let pid = project_id.to_string();
-            let svc = service.clone();
-            let sel = on_select_service.clone();
-            let refresh = on_refresh.clone();
-            start_btn.connect_clicked(move |_| {
-                mgr.borrow_mut().start_service(&pid, &svc);
-                sel(svc.id.clone());
-                refresh();
-            });
-        }
-        top_row.append(&start_btn);
-    }
-
-    if let Some(url) = &service.url
-        && !url.trim().is_empty()
-    {
-        let open_btn = gtk::Button::builder()
-            .icon_name("external-link-symbolic")
-            .tooltip_text(format!("Abrir {url}"))
-            .css_classes(["flat", "circular"])
-            .build();
-        let url_clone = url.clone();
-        let notify = on_notify.clone();
-        open_btn.connect_clicked(move |_| {
-            if let Err(err) = open::that(&url_clone) {
-                notify(&format!("No se pudo abrir {url_clone}: {err}"));
-            }
-        });
-        top_row.append(&open_btn);
-    }
-
-    let console_btn = gtk::Button::builder()
-        .icon_name("utilities-terminal-symbolic")
-        .tooltip_text("Ver consola de esta terminal")
-        .css_classes(if is_selected_console {
-            vec!["circular"]
-        } else {
-            vec!["flat", "circular"]
-        })
-        .build();
-    {
-        let sid = service.id.clone();
-        let sel = on_select_service.clone();
-        console_btn.connect_clicked(move |_| sel(sid.clone()));
-    }
-    top_row.append(&console_btn);
-
-    outer.append(&top_row);
-
-    // Chip de comando estilo terminal + botón rápido de copia.
-    let cmd_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    cmd_box.add_css_class("cmd-chip");
-
-    let prompt_lbl = gtk::Label::builder()
-        .label("$")
-        .css_classes(["accent", "monospace"])
-        .build();
-    let cmd_lbl = gtk::Label::builder()
-        .label(&service.command)
-        .xalign(0.0)
-        .hexpand(true)
-        .ellipsize(gtk::pango::EllipsizeMode::End)
-        .selectable(true)
-        .build();
-    let copy_cmd_btn = gtk::Button::builder()
-        .icon_name("edit-copy-symbolic")
-        .tooltip_text("Copiar comando")
-        .css_classes(["flat"])
-        .build();
-    {
-        let cmd_text = service.command.clone();
-        let notify = on_notify.clone();
-        copy_cmd_btn.connect_clicked(move |btn| {
-            btn.clipboard().set_text(&cmd_text);
-            notify("Comando copiado.");
-        });
-    }
-    cmd_box.append(&prompt_lbl);
-    cmd_box.append(&cmd_lbl);
-    cmd_box.append(&copy_cmd_btn);
-    outer.append(&cmd_box);
-
-    // Ruta acortada + URL opcional.
-    let meta_line = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-    let cwd_lbl = gtk::Label::builder()
-        .label(theme::shorten_home_path(&service.cwd))
-        .xalign(0.0)
-        .ellipsize(gtk::pango::EllipsizeMode::Middle)
-        .css_classes(["dim-label", "caption", "monospace"])
-        .build();
-    meta_line.append(&cwd_lbl);
-
-    if let Some(url) = &service.url
-        && !url.trim().is_empty()
-    {
-        let url_lbl = gtk::Label::builder()
-            .label(url)
-            .xalign(0.0)
-            .ellipsize(gtk::pango::EllipsizeMode::End)
-            .css_classes(["accent", "caption", "monospace"])
-            .build();
-        meta_line.append(&url_lbl);
-    }
-    outer.append(&meta_line);
-
-    row.set_child(Some(&outer));
-    row
 }

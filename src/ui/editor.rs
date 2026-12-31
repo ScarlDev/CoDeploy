@@ -1,20 +1,21 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use adw::prelude::*;
 use gtk4::{self as gtk, gio};
 use libadwaita as adw;
 
-use crate::model::{ProjectConfig, ServiceConfig};
+use crate::model::{ProjectConfig, ServiceConfig, is_allowed_web_url};
 
 type RebuildSlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
+type WeakRebuildSlot = Weak<RefCell<Option<Rc<dyn Fn()>>>>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EditorMode {
     New,
-    Edit(usize),
+    Edit(String),
 }
 
 #[derive(Debug, Clone)]
@@ -123,6 +124,11 @@ impl ServiceDraft {
             let trimmed = self.url.trim();
             if trimmed.is_empty() {
                 None
+            } else if !is_allowed_web_url(trimmed) {
+                return Err(format!(
+                    "La URL de '{}' debe comenzar con http:// o https:// y ser válida.",
+                    name
+                ));
             } else {
                 Some(trimmed.to_string())
             }
@@ -149,6 +155,7 @@ pub struct ProjectDraft {
     pub project_id: String,
     pub name: String,
     pub description: String,
+    pub cwd: String,
     pub services: Vec<ServiceDraft>,
 }
 
@@ -159,6 +166,7 @@ impl ProjectDraft {
             project_id: String::new(),
             name: String::new(),
             description: String::new(),
+            cwd: String::new(),
             services: vec![ServiceDraft::empty(default_dir)],
         }
     }
@@ -168,6 +176,7 @@ impl ProjectDraft {
             project_id: project.id.clone(),
             name: project.name.clone(),
             description: project.description.clone(),
+            cwd: project.cwd.clone().unwrap_or_default(),
             services: project
                 .services
                 .iter()
@@ -190,10 +199,20 @@ impl ProjectDraft {
             services.push(draft.to_config(idx)?);
         }
 
+        let cwd = {
+            let trimmed = self.cwd.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        };
+
         Ok(ProjectConfig {
             id: self.project_id.clone(),
             name: name.to_string(),
             description: self.description.trim().to_string(),
+            cwd,
             services,
         })
     }
@@ -256,6 +275,39 @@ pub fn present_project_editor(
         .title("Descripción (opcional)")
         .text(&draft.borrow().description)
         .build();
+    let project_cwd_row = adw::EntryRow::builder()
+        .title("Carpeta raíz del proyecto (opcional, usada por agentes CLI)")
+        .text(&draft.borrow().cwd)
+        .build();
+    let pick_project_cwd_btn = gtk::Button::builder()
+        .icon_name("folder-open-symbolic")
+        .tooltip_text("Elegir carpeta raíz del proyecto")
+        .valign(gtk::Align::Center)
+        .css_classes(["flat"])
+        .build();
+    {
+        let row_ref = project_cwd_row.clone();
+        let win = parent.clone();
+        pick_project_cwd_btn.connect_clicked(move |_| {
+            let file_dialog = gtk::FileDialog::builder()
+                .title("Seleccionar carpeta raíz del proyecto")
+                .modal(true)
+                .build();
+            let current = row_ref.text().to_string();
+            if Path::new(&current).is_dir() {
+                file_dialog.set_initial_folder(Some(&gio::File::for_path(&current)));
+            }
+            let row_for_cb = row_ref.clone();
+            file_dialog.select_folder(Some(&win), None::<&gio::Cancellable>, move |result| {
+                if let Ok(folder) = result
+                    && let Some(path) = folder.path()
+                {
+                    row_for_cb.set_text(&path.display().to_string());
+                }
+            });
+        });
+    }
+    project_cwd_row.add_suffix(&pick_project_cwd_btn);
 
     {
         let d = draft.clone();
@@ -269,9 +321,16 @@ pub fn present_project_editor(
             d.borrow_mut().description = row.text().to_string();
         });
     }
+    {
+        let d = draft.clone();
+        project_cwd_row.connect_changed(move |row| {
+            d.borrow_mut().cwd = row.text().to_string();
+        });
+    }
 
     meta_group.add(&name_row);
     meta_group.add(&desc_row);
+    meta_group.add(&project_cwd_row);
     content_box.append(&meta_group);
 
     // Encabezado de terminales con botón + Agregar terminal.
@@ -307,12 +366,13 @@ pub fn present_project_editor(
     dialog.set_child(Some(&toolbar));
 
     // Función recursiva para reconstruir las tarjetas de terminales al agregar/quitar/reordenar.
+    // Usa referencia `Weak` para evitar ciclos de memoria `Rc` al cerrar el diálogo.
     let rebuild_slot: RebuildSlot = Rc::new(RefCell::new(None));
     let rebuild_fn: Rc<dyn Fn()> = {
         let container = services_container.clone();
         let draft = draft.clone();
         let parent_win = parent.clone();
-        let rebuild_slot_inner = rebuild_slot.clone();
+        let rebuild_slot_weak: WeakRebuildSlot = Rc::downgrade(&rebuild_slot);
 
         Rc::new(move || {
             while let Some(child) = container.first_child() {
@@ -335,10 +395,12 @@ pub fn present_project_editor(
                         .css_classes(["flat"])
                         .build();
                     let d = draft.clone();
-                    let rs = rebuild_slot_inner.clone();
+                    let rs = rebuild_slot_weak.clone();
                     up_btn.connect_clicked(move |_| {
                         d.borrow_mut().services.swap(idx, idx - 1);
-                        if let Some(f) = rs.borrow().as_ref() {
+                        if let Some(slot) = rs.upgrade()
+                            && let Some(f) = slot.borrow().as_ref().cloned()
+                        {
                             f();
                         }
                     });
@@ -351,10 +413,12 @@ pub fn present_project_editor(
                         .css_classes(["flat"])
                         .build();
                     let d = draft.clone();
-                    let rs = rebuild_slot_inner.clone();
+                    let rs = rebuild_slot_weak.clone();
                     down_btn.connect_clicked(move |_| {
                         d.borrow_mut().services.swap(idx, idx + 1);
-                        if let Some(f) = rs.borrow().as_ref() {
+                        if let Some(slot) = rs.upgrade()
+                            && let Some(f) = slot.borrow().as_ref().cloned()
+                        {
                             f();
                         }
                     });
@@ -367,10 +431,12 @@ pub fn present_project_editor(
                         .css_classes(["flat", "destructive-action"])
                         .build();
                     let d = draft.clone();
-                    let rs = rebuild_slot_inner.clone();
+                    let rs = rebuild_slot_weak.clone();
                     rm_btn.connect_clicked(move |_| {
                         d.borrow_mut().services.remove(idx);
-                        if let Some(f) = rs.borrow().as_ref() {
+                        if let Some(slot) = rs.upgrade()
+                            && let Some(f) = slot.borrow().as_ref().cloned()
+                        {
                             f();
                         }
                     });
@@ -587,16 +653,25 @@ pub fn present_project_editor(
         let d = draft.clone();
         let dlg = dialog.clone();
         let banner = error_banner.clone();
+        let mode_clone = mode.clone();
         save_btn.connect_clicked(move |_| match d.borrow().build_project() {
             Ok(project) => {
                 banner.set_revealed(false);
-                on_save(mode, project);
+                on_save(mode_clone.clone(), project);
                 dlg.close();
             }
             Err(err) => {
                 banner.set_title(&err);
                 banner.set_revealed(true);
             }
+        });
+    }
+
+    // Limpiar el slot al cerrarse el diálogo para liberar recursos inmediatamente.
+    {
+        let slot = rebuild_slot.clone();
+        dialog.connect_closed(move |_| {
+            *slot.borrow_mut() = None;
         });
     }
 
@@ -693,5 +768,15 @@ mod tests {
         editor.services[0].wait_for_port_text = "5433".into();
         editor.services[0].env_text = "SIN_IGUAL".into();
         assert!(editor.build_project().is_err());
+
+        editor.services[0].env_text.clear();
+        editor.services[0].url = "file:///etc/passwd".into();
+        assert!(editor.build_project().is_err());
+
+        editor.services[0].url = "javascript:alert(1)".into();
+        assert!(editor.build_project().is_err());
+
+        editor.services[0].url = "https://localhost:5173/app".into();
+        assert!(editor.build_project().is_ok());
     }
 }

@@ -3,16 +3,20 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
 use crate::model::{ProjectConfig, ServiceConfig};
 
 const MAX_LOG_LINES: usize = 3_000;
+const MAX_LINE_BYTES: usize = 16 * 1024;
+const LINE_TRUNCATED_SUFFIX: &str = " … [línea truncada]";
+const EVENT_CHANNEL_CAPACITY: usize = 256;
+const MAX_EVENTS_PER_TICK: usize = 128;
 const DEFAULT_PTY_ROWS: u16 = 32;
 const DEFAULT_PTY_COLS: u16 = 120;
 
@@ -79,7 +83,8 @@ struct ActiveHandle {
     pid: Option<u32>,
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     master: Arc<Mutex<Box<dyn MasterPty + Send>>>,
-    child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
+    killer: Box<dyn ChildKiller + Send + Sync>,
+    exited: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for ActiveHandle {
@@ -95,7 +100,11 @@ pub struct ServiceRuntime {
     pub status: ServiceStatus,
     pub logs: VecDeque<String>,
     pub log_revision: u64,
+    pub total_committed_lines: u64,
+    pub reset_version: u64,
     pending_line: String,
+    pending_truncated: bool,
+    pending_cr: bool,
     run_id: u64,
     cancel_start: Option<Arc<AtomicBool>>,
     handle: Option<ActiveHandle>,
@@ -107,7 +116,11 @@ impl Default for ServiceRuntime {
             status: ServiceStatus::Stopped,
             logs: VecDeque::new(),
             log_revision: 0,
+            total_committed_lines: 0,
+            reset_version: 0,
             pending_line: String::new(),
+            pending_truncated: false,
+            pending_cr: false,
             run_id: 0,
             cancel_start: None,
             handle: None,
@@ -116,39 +129,67 @@ impl Default for ServiceRuntime {
 }
 
 impl ServiceRuntime {
-    /// Agrega texto recibido del PTY manejando `\r\n`, `\n` y sobrescrituras con `\r`.
+    /// Agrega texto recibido del PTY manejando `\r\n` (incluso partido entre chunks),
+    /// `\n`, sobrescrituras con `\r` y truncado de líneas excesivamente largas.
     fn push_output(&mut self, chunk: &str) {
         if !chunk.is_empty() {
             self.log_revision = self.log_revision.wrapping_add(1);
         }
         let mut chars = chunk.chars().peekable();
         while let Some(ch) = chars.next() {
+            if self.pending_cr {
+                self.pending_cr = false;
+                if ch == '\n' {
+                    self.commit_pending_line();
+                    continue;
+                }
+                // El `\r` anterior no fue seguido por `\n`: sobrescribe la línea actual.
+                self.pending_line.clear();
+                self.pending_truncated = false;
+            }
+
             match ch {
                 '\r' => {
                     if chars.peek() == Some(&'\n') {
                         chars.next();
                         self.commit_pending_line();
+                    } else if chars.peek().is_none() {
+                        // Diferimos la decisión por si el siguiente chunk empieza con `\n`.
+                        self.pending_cr = true;
                     } else {
                         // Sobrescribe la línea actual (típico en barras de progreso o spinners).
                         self.pending_line.clear();
+                        self.pending_truncated = false;
                     }
                 }
                 '\n' => self.commit_pending_line(),
-                _ => self.pending_line.push(ch),
+                _ => {
+                    if !self.pending_truncated {
+                        if self.pending_line.len() + ch.len_utf8() <= MAX_LINE_BYTES {
+                            self.pending_line.push(ch);
+                        } else {
+                            self.pending_line.push_str(LINE_TRUNCATED_SUFFIX);
+                            self.pending_truncated = true;
+                        }
+                    }
+                }
             }
         }
     }
 
     fn push_system_line(&mut self, msg: impl Into<String>) {
+        self.pending_cr = false;
         if !self.pending_line.is_empty() {
             self.commit_pending_line();
         }
+        self.pending_truncated = false;
         self.push_line_capped(msg.into());
         self.log_revision = self.log_revision.wrapping_add(1);
     }
 
     fn commit_pending_line(&mut self) {
         let line = std::mem::take(&mut self.pending_line);
+        self.pending_truncated = false;
         self.push_line_capped(line);
     }
 
@@ -157,6 +198,11 @@ impl ServiceRuntime {
             self.logs.pop_front();
         }
         self.logs.push_back(line);
+        self.total_committed_lines = self.total_committed_lines.wrapping_add(1);
+    }
+
+    pub fn pending_line(&self) -> &str {
+        &self.pending_line
     }
 
     /// Devuelve todas las líneas completas más la línea parcial activa (ej. un prompt de contraseña SSH).
@@ -171,18 +217,27 @@ impl ServiceRuntime {
 
     pub fn clear_logs(&mut self) {
         self.logs.clear();
+        self.logs.shrink_to_fit();
         self.pending_line.clear();
+        self.pending_line.shrink_to_fit();
+        self.pending_truncated = false;
+        self.pending_cr = false;
+        self.reset_version = self.reset_version.wrapping_add(1);
         self.log_revision = self.log_revision.wrapping_add(1);
     }
 }
 
+/// Callback opcional invocado desde hilos de fondo al encolar un nuevo evento PTY.
+pub type WakeupCallback = Arc<dyn Fn() + Send + Sync>;
+
 /// Motor central de CoDeploy: gestiona el ciclo de vida, E/S y apagado limpio de cada PTY.
 pub struct ProcessManager {
     runtimes: HashMap<ServiceKey, ServiceRuntime>,
-    event_tx: Sender<ProcessEvent>,
+    event_tx: SyncSender<ProcessEvent>,
     event_rx: Receiver<ProcessEvent>,
     next_run_id: u64,
-    wake_ui: Option<Arc<dyn Fn() + Send + Sync>>,
+    wakeup: Option<WakeupCallback>,
+    in_flight_terminations: Vec<Arc<AtomicBool>>,
 }
 
 impl Default for ProcessManager {
@@ -193,20 +248,20 @@ impl Default for ProcessManager {
 
 impl ProcessManager {
     pub fn new() -> Self {
-        let (event_tx, event_rx) = mpsc::channel();
+        let (event_tx, event_rx) = mpsc::sync_channel(EVENT_CHANNEL_CAPACITY);
         Self {
             runtimes: HashMap::new(),
             event_tx,
             event_rx,
             next_run_id: 1,
-            wake_ui: None,
+            wakeup: None,
+            in_flight_terminations: Vec::new(),
         }
     }
 
-    /// Permite registrar un callback opcional para despertar una UI cuando llegue nueva salida.
-    #[allow(dead_code)]
-    pub fn set_wake_callback(&mut self, callback: Arc<dyn Fn() + Send + Sync>) {
-        self.wake_ui = Some(callback);
+    /// Registra un callback thread-safe para despertar a la UI cuando lleguen eventos PTY.
+    pub fn set_wakeup_callback(&mut self, wakeup: WakeupCallback) {
+        self.wakeup = Some(wakeup);
     }
 
     pub fn runtime(&self, key: &ServiceKey) -> Option<&ServiceRuntime> {
@@ -226,6 +281,42 @@ impl ProcessManager {
         }
     }
 
+    /// Detiene y elimina del mapa el estado/logs de un servicio eliminado.
+    pub fn remove_runtime(&mut self, key: &ServiceKey) {
+        self.stop_service(key);
+        self.runtimes.remove(key);
+    }
+
+    /// Detiene y elimina del mapa el estado/logs de todos los servicios de un proyecto.
+    pub fn remove_project_runtimes(&mut self, project_id: &str) {
+        let keys: Vec<ServiceKey> = self
+            .runtimes
+            .keys()
+            .filter(|k| k.project_id == project_id)
+            .cloned()
+            .collect();
+        for key in keys {
+            self.remove_runtime(&key);
+        }
+    }
+
+    /// Detiene y elimina cualquier runtime cuyo `(project_id, service_id)` ya no exista en `config`.
+    pub fn prune_missing(&mut self, config: &crate::model::AppConfig) {
+        let stale_keys: Vec<ServiceKey> = self
+            .runtimes
+            .keys()
+            .filter(|key| {
+                !config.projects.iter().any(|p| {
+                    p.id == key.project_id && p.services.iter().any(|s| s.id == key.service_id)
+                })
+            })
+            .cloned()
+            .collect();
+        for key in stale_keys {
+            self.remove_runtime(&key);
+        }
+    }
+
     /// Inicia todos los servicios con `auto_start = true` de un proyecto respetando
     /// su `delay_ms` y su espera opcional de puerto local (`wait_for_port`).
     pub fn start_project(&mut self, project: &ProjectConfig) {
@@ -240,6 +331,7 @@ impl ProcessManager {
                     service,
                     service.delay_ms,
                     service.wait_for_port,
+                    None,
                 );
             }
         }
@@ -257,16 +349,19 @@ impl ProcessManager {
 
     /// Inicia un servicio individual de inmediato (sin esperar `delay_ms` ni `wait_for_port`).
     pub fn start_service(&mut self, project_id: &str, service: &ServiceConfig) {
-        self.start_service_scheduled(project_id, service, 0, None);
+        self.start_service_scheduled(project_id, service, 0, None, None);
     }
 
-    /// Reinicia un servicio (detiene si estaba activo y lo vuelve a lanzar).
+    /// Reinicia un servicio asegurando que la instancia previa termine por completo
+    /// (en segundo plano, sin bloquear la UI) antes de lanzar la nueva.
     pub fn restart_service(&mut self, project_id: &str, service: &ServiceConfig) {
         let key = ServiceKey::new(project_id, &service.id);
-        if self.status(&key).is_active() {
-            self.stop_service(&key);
-        }
-        self.start_service_scheduled(project_id, service, 0, None);
+        let previous_handle = if self.status(&key).is_active() {
+            self.detach_service_handle(&key)
+        } else {
+            None
+        };
+        self.start_service_scheduled(project_id, service, 0, None, previous_handle);
     }
 
     fn start_service_scheduled(
@@ -275,9 +370,13 @@ impl ProcessManager {
         service: &ServiceConfig,
         delay_ms: u64,
         wait_for_port: Option<u16>,
+        previous_handle: Option<ActiveHandle>,
     ) {
         let key = ServiceKey::new(project_id, &service.id);
         if self.status(&key).is_active() {
+            if let Some(handle) = previous_handle {
+                self.terminate_handle_tracked(handle);
+            }
             return;
         }
 
@@ -312,9 +411,23 @@ impl ProcessManager {
 
         let service_clone = service.clone();
         let tx = self.event_tx.clone();
-        let wake = self.wake_ui.clone();
+        let wakeup = self.wakeup.clone();
+        let term_done = previous_handle
+            .as_ref()
+            .map(|_| self.track_termination_flag());
 
         thread::spawn(move || {
+            if let Some(old_handle) = previous_handle {
+                terminate_handles_blocking(vec![old_handle], None);
+                if let Some(done) = term_done {
+                    done.store(true, Ordering::Release);
+                }
+            }
+
+            if cancel_flag.load(Ordering::Relaxed) {
+                return;
+            }
+
             if delay_ms > 0 {
                 let mut remaining = delay_ms;
                 while remaining > 0 {
@@ -328,9 +441,25 @@ impl ProcessManager {
             }
 
             if let Some(port) = wait_for_port {
+                let wait_started = Instant::now();
+                let mut warned_slow = false;
                 while !is_local_port_open(port) {
                     if cancel_flag.load(Ordering::Relaxed) {
                         return;
+                    }
+                    if !warned_slow && wait_started.elapsed() >= Duration::from_secs(30) {
+                        warned_slow = true;
+                        send_event(
+                            &tx,
+                            &wakeup,
+                            ProcessEvent::Output {
+                                key: key.clone(),
+                                run_id,
+                                chunk: format!(
+                                    "[CoDeploy] El puerto local {port} sigue cerrado tras 30 s; verifica si el servicio dependiente falló.\n"
+                                ),
+                            },
+                        );
                     }
                     thread::sleep(Duration::from_millis(180));
                 }
@@ -339,42 +468,61 @@ impl ProcessManager {
                     return;
                 }
 
-                let _ = tx.send(ProcessEvent::Output {
-                    key: key.clone(),
-                    run_id,
-                    chunk: format!(
-                        "[CoDeploy] Puerto local {port} listo. Iniciando '{}' en {}...\n",
-                        service_clone.name, service_clone.cwd
-                    ),
-                });
-                if let Some(cb) = &wake {
-                    cb();
-                }
+                send_event(
+                    &tx,
+                    &wakeup,
+                    ProcessEvent::Output {
+                        key: key.clone(),
+                        run_id,
+                        chunk: format!(
+                            "[CoDeploy] Puerto local {port} listo. Iniciando '{}' en {}...\n",
+                            service_clone.name, service_clone.cwd
+                        ),
+                    },
+                );
             }
 
-            if cancel_flag.load(Ordering::Relaxed) {
+            if cancel_flag.load(Ordering::Acquire) {
                 return;
             }
 
-            spawn_in_pty(key, run_id, &service_clone, tx, wake);
+            spawn_in_pty(key, run_id, &service_clone, cancel_flag, tx, wakeup);
+        });
+    }
+
+    fn track_termination_flag(&mut self) -> Arc<AtomicBool> {
+        self.in_flight_terminations
+            .retain(|flag| !flag.load(Ordering::Acquire));
+        let done = Arc::new(AtomicBool::new(false));
+        self.in_flight_terminations.push(Arc::clone(&done));
+        done
+    }
+
+    fn terminate_handle_tracked(&mut self, handle: ActiveHandle) {
+        let done = self.track_termination_flag();
+        thread::spawn(move || {
+            terminate_handles_blocking(vec![handle], None);
+            done.store(true, Ordering::Release);
         });
     }
 
     /// Detiene un servicio matando su grupo completo de procesos (PGID) para no dejar
     /// subprocesos o puertos huérfanos.
     pub fn stop_service(&mut self, key: &ServiceKey) {
-        let Some(runtime) = self.runtimes.get_mut(key) else {
-            return;
-        };
+        if let Some(handle) = self.detach_service_handle(key) {
+            self.terminate_handle_tracked(handle);
+        }
+    }
+
+    fn detach_service_handle(&mut self, key: &ServiceKey) -> Option<ActiveHandle> {
+        let runtime = self.runtimes.get_mut(key)?;
 
         if let Some(cancel) = runtime.cancel_start.take() {
-            cancel.store(true, Ordering::Relaxed);
+            cancel.store(true, Ordering::Release);
         }
 
         let had_active = runtime.status.is_active();
-        if let Some(handle) = runtime.handle.take() {
-            terminate_handle_async(handle);
-        }
+        let handle = runtime.handle.take();
 
         if had_active {
             runtime.status = ServiceStatus::Stopped;
@@ -383,13 +531,61 @@ impl ProcessManager {
             runtime.run_id = self.next_run_id;
             self.next_run_id += 1;
         }
+        handle
     }
 
-    /// Detiene absolutamente todos los procesos activos (útil al cerrar CoDeploy).
+    /// Detiene absolutamente todos los procesos activos en segundo plano (sin bloquear la UI).
     pub fn stop_all(&mut self) {
         let keys: Vec<ServiceKey> = self.runtimes.keys().cloned().collect();
         for key in keys {
             self.stop_service(&key);
+        }
+    }
+
+    /// Detiene todos los procesos activos esperando de forma síncrona (hasta ~600 ms en paralelo)
+    /// antes de escalar a `SIGKILL`. Debe usarse al cerrar la aplicación o en `Drop`.
+    pub fn stop_all_blocking(&mut self) {
+        let keys: Vec<ServiceKey> = self.runtimes.keys().cloned().collect();
+        let mut handles = Vec::new();
+        for key in keys {
+            if let Some(handle) = self.detach_service_handle(&key) {
+                handles.push(handle);
+            }
+        }
+        // Drenar también cualquier proceso recién nacido cuyo `Spawned` aún no se procesó.
+        while let Ok(event) = self.event_rx.try_recv() {
+            if let ProcessEvent::Spawned { handle, .. } = event {
+                handles.push(handle);
+            }
+        }
+        terminate_handles_blocking(handles, Some(&self.event_rx));
+
+        // Esperar también a que finalice cualquier terminación previa en curso
+        // (ej. durante `restart_service` o `stop_service`), drenando el canal para evitar bloqueos.
+        self.in_flight_terminations
+            .retain(|flag| !flag.load(Ordering::Acquire));
+        if !self.in_flight_terminations.is_empty() {
+            let deadline = Instant::now() + Duration::from_millis(750);
+            while Instant::now() < deadline {
+                let mut late_handles = Vec::new();
+                while let Ok(event) = self.event_rx.try_recv() {
+                    if let ProcessEvent::Spawned { handle, .. } = event {
+                        late_handles.push(handle);
+                    }
+                }
+                if !late_handles.is_empty() {
+                    terminate_handles_blocking(late_handles, Some(&self.event_rx));
+                }
+                if self
+                    .in_flight_terminations
+                    .iter()
+                    .all(|flag| flag.load(Ordering::Acquire))
+                {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            self.in_flight_terminations.clear();
         }
     }
 
@@ -416,35 +612,41 @@ impl ProcessManager {
         self.send_input(key, "\x03")
     }
 
-    /// Redimensiona el PTY si cambia el tamaño del panel de consola.
-    #[allow(dead_code)]
-    pub fn resize_pty(&self, key: &ServiceKey, cols: u16, rows: u16) {
+    /// Redimensiona el PTY si existe un proceso activo y devuelve `true` si se aplicó.
+    pub fn resize_pty(&self, key: &ServiceKey, cols: u16, rows: u16) -> bool {
         if let Some(runtime) = self.runtimes.get(key)
             && let Some(handle) = &runtime.handle
             && let Ok(master) = handle.master.lock()
         {
-            let _ = master.resize(PtySize {
-                rows: rows.max(5),
-                cols: cols.max(20),
-                pixel_width: 0,
-                pixel_height: 0,
-            });
+            return master
+                .resize(PtySize {
+                    rows: rows.max(5),
+                    cols: cols.max(20),
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .is_ok();
         }
+        false
     }
 
     /// Procesa todos los eventos pendientes de los hilos de fondo (no bloqueante).
     /// Devuelve `true` si hubo cambios de estado o nuevos logs.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn poll_events(&mut self) -> bool {
-        let (status_changed, logs_changed) = self.poll_events_detailed();
-        status_changed || logs_changed
+        let (status_changed, logs_changed, has_more) = self.poll_events_detailed();
+        status_changed || logs_changed || has_more
     }
 
-    /// Igual que `poll_events`, pero separa si cambió el estado de algún servicio
-    /// (`status_changed`) o si llegaron líneas de salida (`logs_changed`).
-    pub fn poll_events_detailed(&mut self) -> (bool, bool) {
+    /// Procesa hasta `MAX_EVENTS_PER_TICK` eventos pendientes para no bloquear el hilo principal de GTK.
+    /// Devuelve `(status_changed, logs_changed, has_more)`.
+    pub fn poll_events_detailed(&mut self) -> (bool, bool, bool) {
         let mut status_changed = false;
         let mut logs_changed = false;
+        let mut processed = 0usize;
+        let mut has_more = false;
+        let mut stale_handles = Vec::new();
+
         while let Ok(event) = self.event_rx.try_recv() {
             match event {
                 ProcessEvent::Spawned {
@@ -461,10 +663,10 @@ impl ProcessManager {
                             rt.cancel_start = None;
                         } else {
                             // El usuario detuvo el servicio justo cuando terminaba de nacer.
-                            terminate_handle_async(handle);
+                            stale_handles.push(handle);
                         }
                     } else {
-                        terminate_handle_async(handle);
+                        stale_handles.push(handle);
                     }
                 }
                 ProcessEvent::Output { key, run_id, chunk } => {
@@ -502,14 +704,25 @@ impl ProcessManager {
                     }
                 }
             }
+
+            processed += 1;
+            if processed >= MAX_EVENTS_PER_TICK {
+                has_more = true;
+                break;
+            }
         }
-        (status_changed, logs_changed)
+
+        for handle in stale_handles {
+            self.terminate_handle_tracked(handle);
+        }
+
+        (status_changed, logs_changed, has_more)
     }
 }
 
 impl Drop for ProcessManager {
     fn drop(&mut self) {
-        self.stop_all();
+        self.stop_all_blocking();
     }
 }
 
@@ -523,26 +736,39 @@ fn is_local_port_open(port: u16) -> bool {
     TcpStream::connect_timeout(&ipv6, timeout).is_ok()
 }
 
+fn send_event(
+    tx: &SyncSender<ProcessEvent>,
+    wakeup: &Option<WakeupCallback>,
+    event: ProcessEvent,
+) -> bool {
+    if tx.send(event).is_ok() {
+        if let Some(cb) = wakeup {
+            cb();
+        }
+        true
+    } else {
+        false
+    }
+}
+
 fn spawn_in_pty(
     key: ServiceKey,
     run_id: u64,
     service: &ServiceConfig,
-    tx: Sender<ProcessEvent>,
-    wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    cancel_flag: Arc<AtomicBool>,
+    tx: SyncSender<ProcessEvent>,
+    wakeup: Option<WakeupCallback>,
 ) {
-    let notify = |wake: &Option<Arc<dyn Fn() + Send + Sync>>| {
-        if let Some(cb) = wake {
-            cb();
-        }
-    };
-
     if !Path::new(&service.cwd).is_dir() {
-        let _ = tx.send(ProcessEvent::Failed {
-            key,
-            run_id,
-            error: format!("La carpeta de trabajo no existe: '{}'", service.cwd),
-        });
-        notify(&wake);
+        send_event(
+            &tx,
+            &wakeup,
+            ProcessEvent::Failed {
+                key,
+                run_id,
+                error: format!("La carpeta de trabajo no existe: '{}'", service.cwd),
+            },
+        );
         return;
     }
 
@@ -555,26 +781,32 @@ fn spawn_in_pty(
     }) {
         Ok(pair) => pair,
         Err(err) => {
-            let _ = tx.send(ProcessEvent::Failed {
-                key,
-                run_id,
-                error: format!("No se pudo abrir un PTY del sistema: {err}"),
-            });
-            notify(&wake);
+            send_event(
+                &tx,
+                &wakeup,
+                ProcessEvent::Failed {
+                    key,
+                    run_id,
+                    error: format!("No se pudo abrir un PTY del sistema: {err}"),
+                },
+            );
             return;
         }
     };
 
     let cmd = build_shell_command(service);
-    let child = match pair.slave.spawn_command(cmd) {
+    let mut child = match pair.slave.spawn_command(cmd) {
         Ok(child) => child,
         Err(err) => {
-            let _ = tx.send(ProcessEvent::Failed {
-                key,
-                run_id,
-                error: format!("No se pudo ejecutar el comando: {err}"),
-            });
-            notify(&wake);
+            send_event(
+                &tx,
+                &wakeup,
+                ProcessEvent::Failed {
+                    key,
+                    run_id,
+                    error: format!("No se pudo ejecutar el comando: {err}"),
+                },
+            );
             return;
         }
     };
@@ -583,15 +815,26 @@ fn spawn_in_pty(
     drop(pair.slave);
 
     let pid = child.process_id();
+    if cancel_flag.load(Ordering::Acquire) {
+        kill_pid_group_force(pid);
+        let _ = child.kill();
+        let _ = child.wait();
+        return;
+    }
     let mut reader = match pair.master.try_clone_reader() {
         Ok(reader) => reader,
         Err(err) => {
-            let _ = tx.send(ProcessEvent::Failed {
-                key,
-                run_id,
-                error: format!("No se pudo leer la salida del PTY: {err}"),
-            });
-            notify(&wake);
+            let _ = child.kill();
+            let _ = child.wait();
+            send_event(
+                &tx,
+                &wakeup,
+                ProcessEvent::Failed {
+                    key,
+                    run_id,
+                    error: format!("No se pudo leer la salida del PTY: {err}"),
+                },
+            );
             return;
         }
     };
@@ -599,84 +842,177 @@ fn spawn_in_pty(
     let writer = match pair.master.take_writer() {
         Ok(writer) => writer,
         Err(err) => {
-            let _ = tx.send(ProcessEvent::Failed {
-                key,
-                run_id,
-                error: format!("No se pudo abrir la entrada del PTY: {err}"),
-            });
-            notify(&wake);
+            let _ = child.kill();
+            let _ = child.wait();
+            send_event(
+                &tx,
+                &wakeup,
+                ProcessEvent::Failed {
+                    key,
+                    run_id,
+                    error: format!("No se pudo abrir la entrada del PTY: {err}"),
+                },
+            );
             return;
         }
     };
 
-    let child_arc = Arc::new(Mutex::new(child));
+    let killer = child.clone_killer();
+    let exited = Arc::new(AtomicBool::new(false));
     let handle = ActiveHandle {
         pid,
         writer: Arc::new(Mutex::new(writer)),
         master: Arc::new(Mutex::new(pair.master)),
-        child: Arc::clone(&child_arc),
+        killer,
+        exited: Arc::clone(&exited),
     };
 
-    let _ = tx.send(ProcessEvent::Spawned {
-        key: key.clone(),
-        run_id,
-        pid,
-        handle,
-    });
-    notify(&wake);
+    if let Err(mpsc::SendError(ProcessEvent::Spawned { handle, .. })) =
+        tx.send(ProcessEvent::Spawned {
+            key: key.clone(),
+            run_id,
+            pid,
+            handle,
+        })
+    {
+        // El ProcessManager ya fue destruido mientras nacía el hijo: terminamos el PGID de inmediato.
+        terminate_handles_blocking(vec![handle], None);
+        let _ = child.wait();
+        return;
+    }
+    if let Some(cb) = &wakeup {
+        cb();
+    }
 
-    // Hilo lector: transmite salida en vivo sin bloquear la interfaz.
+    // Hilo lector: transmite salida en vivo preservando caracteres UTF-8 multibyte entre lecturas.
     let mut buf = [0u8; 4096];
+    let mut pending_utf8 = Vec::new();
     loop {
         match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                let chunk = String::from_utf8_lossy(&buf[..n]).into_owned();
-                if tx
-                    .send(ProcessEvent::Output {
-                        key: key.clone(),
-                        run_id,
-                        chunk,
-                    })
-                    .is_err()
+                let chunk = decode_utf8_chunk(&mut pending_utf8, &buf[..n]);
+                if !chunk.is_empty()
+                    && !send_event(
+                        &tx,
+                        &wakeup,
+                        ProcessEvent::Output {
+                            key: key.clone(),
+                            run_id,
+                            chunk,
+                        },
+                    )
                 {
                     break;
                 }
-                notify(&wake);
             }
             Err(_) => break,
         }
     }
 
-    // Esperamos el código de salida del proceso hijo.
-    let exit_code = child_arc
-        .lock()
-        .ok()
-        .and_then(|mut c| c.wait().ok())
-        .map(|status| status.exit_code())
-        .unwrap_or(0);
+    let trailing = flush_utf8_pending(&mut pending_utf8);
+    if !trailing.is_empty() {
+        send_event(
+            &tx,
+            &wakeup,
+            ProcessEvent::Output {
+                key: key.clone(),
+                run_id,
+                chunk: trailing,
+            },
+        );
+    }
 
-    let _ = tx.send(ProcessEvent::Exited {
-        key,
-        run_id,
-        code: exit_code,
-    });
-    notify(&wake);
+    // Esperamos el código de salida del proceso hijo sin bloquear ningún Mutex compartido.
+    let exit_code = child.wait().map(|status| status.exit_code()).unwrap_or(0);
+    exited.store(true, Ordering::Release);
+
+    send_event(
+        &tx,
+        &wakeup,
+        ProcessEvent::Exited {
+            key,
+            run_id,
+            code: exit_code,
+        },
+    );
+}
+
+/// Decodifica bytes entrantes preservando secuencias UTF-8 incompletas al final del chunk.
+fn decode_utf8_chunk(pending: &mut Vec<u8>, incoming: &[u8]) -> String {
+    pending.extend_from_slice(incoming);
+    let mut out = String::new();
+    let mut consumed = 0usize;
+
+    while consumed < pending.len() {
+        match std::str::from_utf8(&pending[consumed..]) {
+            Ok(valid) => {
+                out.push_str(valid);
+                consumed = pending.len();
+                break;
+            }
+            Err(err) => {
+                let valid_up_to = err.valid_up_to();
+                if valid_up_to > 0 {
+                    if let Ok(prefix) =
+                        std::str::from_utf8(&pending[consumed..consumed + valid_up_to])
+                    {
+                        out.push_str(prefix);
+                    }
+                    consumed += valid_up_to;
+                }
+                if let Some(bad_len) = err.error_len() {
+                    out.push('\u{FFFD}');
+                    consumed += bad_len;
+                } else {
+                    // Secuencia UTF-8 incompleta al final del buffer: conservar para la próxima lectura.
+                    break;
+                }
+            }
+        }
+    }
+
+    if consumed > 0 {
+        pending.drain(..consumed);
+    }
+    out
+}
+
+fn flush_utf8_pending(pending: &mut Vec<u8>) -> String {
+    if pending.is_empty() {
+        return String::new();
+    }
+    let out = String::from_utf8_lossy(pending).into_owned();
+    pending.clear();
+    out
+}
+
+fn resolve_posix_shell(env_shell: Option<&str>) -> (String, &'static str) {
+    if let Some(candidate) = env_shell.map(str::trim).filter(|s| !s.is_empty()) {
+        let path = Path::new(candidate);
+        let basename = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if path.is_file() {
+            match basename {
+                "bash" | "zsh" => return (candidate.to_string(), "-lc"),
+                "sh" | "dash" | "ash" | "ksh" => return (candidate.to_string(), "-c"),
+                _ => {}
+            }
+        }
+    }
+
+    if Path::new("/bin/bash").exists() {
+        ("/bin/bash".to_string(), "-lc")
+    } else {
+        ("/bin/sh".to_string(), "-c")
+    }
 }
 
 fn build_shell_command(service: &ServiceConfig) -> CommandBuilder {
     let mut cmd = if cfg!(unix) {
-        let shell = if Path::new("/bin/bash").exists() {
-            "/bin/bash"
-        } else {
-            "/bin/sh"
-        };
+        let env_shell = std::env::var("SHELL").ok();
+        let (shell, flag) = resolve_posix_shell(env_shell.as_deref());
         let mut builder = CommandBuilder::new(shell);
-        if shell.ends_with("bash") {
-            builder.arg("-lc");
-        } else {
-            builder.arg("-c");
-        }
+        builder.arg(flag);
         builder.arg(&service.command);
         builder
     } else {
@@ -694,35 +1030,89 @@ fn build_shell_command(service: &ServiceConfig) -> CommandBuilder {
     cmd
 }
 
-fn terminate_handle_async(handle: ActiveHandle) {
-    thread::spawn(move || {
-        #[cfg(unix)]
-        if let Some(pid) = handle.pid {
-            use nix::sys::signal::{Signal, killpg};
-            use nix::unistd::Pid;
+fn kill_pid_group_force(pid: Option<u32>) {
+    #[cfg(unix)]
+    {
+        use nix::sys::signal::{Signal, killpg};
+        use nix::unistd::Pid;
 
-            let pgid = Pid::from_raw(pid as i32);
-            let _ = killpg(pgid, Signal::SIGTERM);
+        if let Some(pid) = pid
+            && pid > 0
+            && pid <= i32::MAX as u32
+        {
+            let _ = killpg(Pid::from_raw(pid as i32), Signal::SIGKILL);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+    }
+}
 
-            // Damos un pequeño margen para cierre limpio (ej. cerrar conexiones o túneles).
-            for _ in 0..12 {
-                if let Ok(mut child) = handle.child.lock()
-                    && matches!(child.try_wait(), Ok(Some(_)))
-                {
-                    return;
-                }
-                thread::sleep(Duration::from_millis(50));
+fn terminate_handles_blocking(
+    mut handles: Vec<ActiveHandle>,
+    drain_rx: Option<&Receiver<ProcessEvent>>,
+) {
+    if handles.is_empty() {
+        return;
+    }
+
+    #[cfg(unix)]
+    {
+        use nix::sys::signal::{Signal, killpg};
+        use nix::unistd::Pid;
+
+        // 1. Enviamos SIGTERM a todos los grupos de procesos válidos en paralelo.
+        for handle in &handles {
+            if let Some(pid) = handle.pid
+                && pid > 0
+                && pid <= i32::MAX as u32
+            {
+                let _ = killpg(Pid::from_raw(pid as i32), Signal::SIGTERM);
             }
-
-            // Si no cerró por las buenas, forzamos la terminación de todo el grupo.
-            let _ = killpg(pgid, Signal::SIGKILL);
         }
 
-        if let Ok(mut child) = handle.child.lock() {
-            let _ = child.kill();
-            let _ = child.wait();
+        // 2. Damos un margen conjunto de hasta 600 ms para apagado limpio,
+        //    drenando el canal acotado para desbloquear hilos lectores si estuviera lleno.
+        let deadline = Instant::now() + Duration::from_millis(600);
+        while Instant::now() < deadline {
+            if let Some(rx) = drain_rx {
+                while let Ok(event) = rx.try_recv() {
+                    if let ProcessEvent::Spawned { handle, .. } = event {
+                        if let Some(pid) = handle.pid
+                            && pid > 0
+                            && pid <= i32::MAX as u32
+                        {
+                            let _ = killpg(Pid::from_raw(pid as i32), Signal::SIGTERM);
+                        }
+                        handles.push(handle);
+                    }
+                }
+            }
+            if handles.iter().all(|h| h.exited.load(Ordering::Acquire)) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(25));
         }
-    });
+
+        // 3. Forzamos SIGKILL en cualquier grupo que siga vivo.
+        for handle in &mut handles {
+            if !handle.exited.load(Ordering::Acquire) {
+                kill_pid_group_force(handle.pid);
+                let _ = handle.killer.kill();
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = drain_rx;
+        for handle in &mut handles {
+            if !handle.exited.load(Ordering::Acquire) {
+                let _ = handle.killer.kill();
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -862,6 +1252,7 @@ mod tests {
             id: "ssh-demo".into(),
             name: "SSH Demo".into(),
             description: String::new(),
+            cwd: None,
             services: vec![backend],
         };
 
@@ -892,5 +1283,260 @@ mod tests {
             output.contains("BACKEND_ARRANCADO"),
             "salida esperada tras abrir puerto: {output}"
         );
+    }
+
+    #[test]
+    fn preserves_split_multibyte_utf8_across_chunks() {
+        let mut pending = Vec::new();
+        let text = "Señal ✔ ⚡ lista";
+        let bytes = text.as_bytes();
+        // Partimos justo en medio de 'ñ' y de '✔'.
+        let mut reconstructed = String::new();
+        for chunk in bytes.chunks(2) {
+            reconstructed.push_str(&decode_utf8_chunk(&mut pending, chunk));
+        }
+        reconstructed.push_str(&flush_utf8_pending(&mut pending));
+        assert_eq!(reconstructed, text);
+    }
+
+    #[test]
+    fn stop_all_blocking_kills_sigterm_ignoring_process() {
+        let mut manager = ProcessManager::new();
+        let svc = make_service("stubborn", "trap '' TERM; echo LISTO_TERCO; sleep 30", 0);
+        let key = ServiceKey::new("demo", "stubborn");
+
+        manager.start_service("demo", &svc);
+
+        let ready = poll_until(&mut manager, 3000, |m| {
+            m.runtime(&key)
+                .map(|r| r.visible_lines().any(|l| l.contains("LISTO_TERCO")))
+                .unwrap_or(false)
+        });
+        assert!(ready, "el proceso debería estar ejecutándose");
+
+        let start = Instant::now();
+        manager.stop_all_blocking();
+        assert_eq!(manager.status(&key), ServiceStatus::Stopped);
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "stop_all_blocking no debería quedarse bloqueado"
+        );
+    }
+
+    #[test]
+    fn removes_runtime_entries_on_cleanup() {
+        let mut manager = ProcessManager::new();
+        let svc = make_service("ephemeral", "echo hola", 0);
+        let key = ServiceKey::new("proj-a", "ephemeral");
+
+        manager.start_service("proj-a", &svc);
+        assert!(manager.runtime(&key).is_some());
+
+        manager.remove_project_runtimes("proj-a");
+        assert!(manager.runtime(&key).is_none());
+    }
+
+    #[test]
+    fn handles_split_crlf_and_carriage_return_overwrites() {
+        let mut rt = ServiceRuntime::default();
+        // `\r\n` partido entre dos chunks no debe borrar la línea.
+        rt.push_output("linea uno\r");
+        rt.push_output("\nlinea dos\r\n");
+        // `\r` sin `\n` sobrescribe la línea parcial (spinner/progreso).
+        rt.push_output("cargando 10%\rcargando 100%");
+        let lines: Vec<&str> = rt.visible_lines().collect();
+        assert_eq!(lines, vec!["linea uno", "linea dos", "cargando 100%"]);
+    }
+
+    #[test]
+    fn prune_missing_removes_stale_runtimes_only() {
+        let mut manager = ProcessManager::new();
+        let svc_keep = make_service("keep", "echo keep", 0);
+        let svc_drop = make_service("drop", "echo drop", 0);
+        let key_keep = ServiceKey::new("p1", "keep");
+        let key_drop = ServiceKey::new("p1", "drop");
+
+        manager.start_service("p1", &svc_keep);
+        manager.start_service("p1", &svc_drop);
+
+        let cfg = crate::model::AppConfig {
+            projects: vec![ProjectConfig {
+                id: "p1".into(),
+                name: "P1".into(),
+                description: String::new(),
+                cwd: None,
+                services: vec![svc_keep],
+            }],
+        };
+
+        manager.prune_missing(&cfg);
+        assert!(manager.runtime(&key_keep).is_some());
+        assert!(manager.runtime(&key_drop).is_none());
+    }
+
+    #[test]
+    fn restart_service_waits_for_previous_process_before_respawning() {
+        let mut manager = ProcessManager::new();
+        let svc = make_service("restartable", "echo V1 && sleep 30", 0);
+        let key = ServiceKey::new("demo", "restartable");
+
+        manager.start_service("demo", &svc);
+        let started = poll_until(&mut manager, 3000, |m| {
+            m.runtime(&key)
+                .map(|r| r.visible_lines().any(|l| l.contains("V1")))
+                .unwrap_or(false)
+        });
+        assert!(started);
+
+        let svc_v2 = make_service("restartable", "echo V2_OK", 0);
+        manager.restart_service("demo", &svc_v2);
+
+        let finished = poll_until(&mut manager, 4000, |m| {
+            matches!(m.status(&key), ServiceStatus::Exited { code: 0 })
+        });
+        assert!(
+            finished,
+            "el servicio reiniciado debería completar con código 0"
+        );
+
+        let output: String = manager
+            .runtime(&key)
+            .unwrap()
+            .visible_lines()
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(output.contains("V2_OK"), "salida inesperada: {output}");
+    }
+
+    #[test]
+    fn resize_pty_returns_false_when_stopped_and_true_when_running() {
+        let mut manager = ProcessManager::new();
+        let svc = make_service("resizable", "echo READY && sleep 30", 0);
+        let key = ServiceKey::new("demo", "resizable");
+
+        assert!(!manager.resize_pty(&key, 100, 30));
+
+        manager.start_service("demo", &svc);
+        let running = poll_until(&mut manager, 3000, |m| {
+            matches!(m.status(&key), ServiceStatus::Running { .. })
+        });
+        assert!(running);
+        assert!(manager.resize_pty(&key, 100, 30));
+
+        manager.stop_all_blocking();
+        assert!(!manager.resize_pty(&key, 90, 25));
+    }
+
+    #[test]
+    fn stop_all_blocking_waits_for_in_flight_restart_termination() {
+        let mut manager = ProcessManager::new();
+        let svc = make_service("restarting", "trap '' TERM; echo READY_R && sleep 30", 0);
+        let key = ServiceKey::new("demo", "restarting");
+
+        manager.start_service("demo", &svc);
+        let ready = poll_until(&mut manager, 3000, |m| {
+            m.runtime(&key)
+                .map(|r| r.visible_lines().any(|l| l.contains("READY_R")))
+                .unwrap_or(false)
+        });
+        assert!(ready);
+
+        // Disparamos reinicio e inmediatamente cerramos la aplicación.
+        manager.restart_service("demo", &svc);
+        let start = Instant::now();
+        manager.stop_all_blocking();
+
+        assert_eq!(manager.status(&key), ServiceStatus::Stopped);
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "stop_all_blocking debería completar en un plazo acotado"
+        );
+    }
+
+    #[test]
+    fn truncates_excessively_long_pending_lines_and_recovers_on_newline() {
+        let mut rt = ServiceRuntime::default();
+        let huge = "A".repeat(MAX_LINE_BYTES + 2_000);
+        rt.push_output(&huge);
+        assert!(rt.pending_line().ends_with(LINE_TRUNCATED_SUFFIX));
+        assert!(rt.pending_line().len() <= MAX_LINE_BYTES + LINE_TRUNCATED_SUFFIX.len());
+
+        rt.push_output("\nsegunda linea\n");
+        let lines: Vec<&str> = rt.visible_lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].ends_with(LINE_TRUNCATED_SUFFIX));
+        assert_eq!(lines[1], "segunda linea");
+
+        rt.clear_logs();
+        assert!(rt.logs.is_empty());
+        assert_eq!(rt.logs.capacity(), 0);
+    }
+
+    #[test]
+    fn poll_events_detailed_respects_per_tick_budget() {
+        let mut manager = ProcessManager::new();
+        let key = ServiceKey::new("demo", "flood");
+        let rt = manager.runtimes.entry(key.clone()).or_default();
+        rt.run_id = 1;
+
+        for i in 0..(MAX_EVENTS_PER_TICK + 10) {
+            manager
+                .event_tx
+                .send(ProcessEvent::Output {
+                    key: key.clone(),
+                    run_id: 1,
+                    chunk: format!("linea {i}\n"),
+                })
+                .expect("channel capacity accommodates test burst");
+        }
+
+        let (_, logs_changed_1, has_more_1) = manager.poll_events_detailed();
+        assert!(logs_changed_1);
+        assert!(has_more_1, "debe indicar que quedan eventos pendientes");
+        assert_eq!(
+            manager.runtime(&key).unwrap().logs.len(),
+            MAX_EVENTS_PER_TICK
+        );
+
+        let (_, logs_changed_2, has_more_2) = manager.poll_events_detailed();
+        assert!(logs_changed_2);
+        assert!(!has_more_2);
+        assert_eq!(
+            manager.runtime(&key).unwrap().logs.len(),
+            MAX_EVENTS_PER_TICK + 10
+        );
+    }
+
+    #[test]
+    fn stop_service_is_tracked_by_stop_all_blocking() {
+        let mut manager = ProcessManager::new();
+        let svc = make_service("stubborn-stop", "trap '' TERM; echo READY_S && sleep 30", 0);
+        let key = ServiceKey::new("demo", "stubborn-stop");
+
+        manager.start_service("demo", &svc);
+        let ready = poll_until(&mut manager, 3000, |m| {
+            m.runtime(&key)
+                .map(|r| r.visible_lines().any(|l| l.contains("READY_S")))
+                .unwrap_or(false)
+        });
+        assert!(ready);
+
+        manager.stop_service(&key);
+        assert!(
+            !manager.in_flight_terminations.is_empty(),
+            "stop_service debe registrar la terminación asíncrona"
+        );
+        manager.stop_all_blocking();
+        assert!(manager.in_flight_terminations.is_empty());
+    }
+
+    #[test]
+    fn resolves_posix_shell_safely_with_fallback() {
+        let (sh, flag) = resolve_posix_shell(Some("/bin/sh"));
+        assert_eq!(sh, "/bin/sh");
+        assert_eq!(flag, "-c");
+
+        let (fallback_sh, _) = resolve_posix_shell(Some("/usr/bin/nonexistent-fish-shell"));
+        assert!(fallback_sh == "/bin/bash" || fallback_sh == "/bin/sh");
     }
 }

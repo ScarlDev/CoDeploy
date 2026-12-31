@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$SCRIPT_DIR"
+
 APP_ID="dev.codeploy.CoDeploy"
 BIN_NAME="codeploy"
 PREFIX="${PREFIX:-$HOME/.local}"
@@ -57,7 +60,7 @@ cat > "$APPS_DIR/$APP_ID.desktop" <<EOF
 Name=CoDeploy
 GenericName=Local Project Launcher
 Comment=Gestor ultraligero de proyectos locales y múltiples terminales
-Exec=$BIN_DIR/$BIN_NAME
+Exec="$BIN_DIR/$BIN_NAME"
 Icon=$APP_ID
 Terminal=false
 Type=Application

@@ -17,9 +17,10 @@ Compatible con cualquier entorno de escritorio (**GNOME, KDE Plasma, XFCE, Cinna
 - **Interfaz oscura moderna y nativa (Adwaita Dark):** panel dividido con buscador, tarjetas de servicios limpias, diálogos nativos, notificaciones *toast* y un binario optimizado de apenas **~1.1 MB**.
 - **Proyectos con múltiples terminales (servicios):** agrupa varios comandos dentro de un mismo proyecto (por ejemplo, túnel SSH + backend) y arráncalos con un clic.
 - **Espera inteligente por puerto TCP (`wait_for_port`) y retardo (`delay_ms`):** haz que tu backend espere automáticamente a que el túnel SSH abra un puerto local (ej. `5433`) antes de iniciar.
-- **Consola PTY integrada en vivo:** colores ANSI reales, pestañas por servicio, auto-scroll, `Ctrl+C`, copiar logs y entrada interactiva con modo **candado (SSH)** para ocultar contraseñas.
-- **Editor visual + `projects.toml`:** crea, edita, reordena y elimina proyectos y terminales desde la app o editando `~/.config/codeploy/projects.toml` directamente.
-- **Apagado limpio:** termina el grupo completo de procesos (`PGID`) al detener un servicio o cerrar la ventana para evitar puertos ocupados o túneles huérfanos.
+- **Consola PTY integrada en vivo:** colores ANSI reales (con soporte limpio para secuencias 256/TrueColor), pestañas por servicio, renderizado incremental que conserva la selección de texto, auto-scroll, `Ctrl+C`, copiar logs y entrada interactiva con modo **candado (SSH)** para ocultar contraseñas.
+- **Integración con Agentes IA CLI:** pestaña dedicada para listar, iniciar, continuar y reanudar conversaciones de **OpenCode (`opencode`)** y **Antigravity (`agy`)** directamente en la terminal de tu sistema en la carpeta del proyecto.
+- **Editor visual + `projects.toml`:** crea, edita, reordena y elimina proyectos y terminales desde la app (con guardado atómico) o editando `~/.config/codeploy/projects.toml` directamente.
+- **Apagado limpio:** termina de forma síncrona el grupo completo de procesos (`PGID`) al cerrar la ventana para evitar puertos ocupados o túneles huérfanos.
 
 ## Requisitos de compilación
 
@@ -51,7 +52,7 @@ Para desinstalar (conservando tu `projects.toml`):
 ## Desarrollo y pruebas
 
 ```bash
-# Ejecutar en modo desarrollo
+# Ejecutar en modo desarrollo (soporta --help, --version y --config <ruta>)
 cargo run
 
 # Correr pruebas unitarias
@@ -90,13 +91,19 @@ url = "http://localhost:8000"
 
 ## Arquitectura
 
-- `src/model.rs` — Modelo de datos (`AppConfig`, `ProjectConfig`, `ServiceConfig`) y normalización de IDs.
-- `src/config.rs` — Carga y guardado de `~/.config/codeploy/projects.toml`.
-- `src/pty_manager.rs` — Motor de procesos con `portable-pty`, espera TCP (`wait_for_port`), lectura por canales y apagado `PGID`.
+- `src/main.rs` — Punto de entrada y parseo de argumentos CLI (`--config`, `--help`, `--version`).
+- `src/model.rs` — Modelo de datos (`AppConfig`, `ProjectConfig`, `ServiceConfig`), normalización de IDs y validación de URLs.
+- `src/config.rs` — Carga y guardado atómico de `~/.config/codeploy/projects.toml`.
+- `src/pty_manager.rs` — Motor de procesos con `portable-pty`, espera TCP (`wait_for_port`), decodificación UTF-8 streaming y apagado limpio `PGID`.
+- `src/terminal_launcher.rs` — Detección de emuladores de terminal Linux (`$TERMINAL`, `kitty`, `alacritty`, `ghostty`, `wezterm`, `gnome-terminal`, `konsole`, etc.) y lanzamiento seguro.
+- `src/agents/` — Registro extensible de agentes CLI (`mod.rs`), adaptador **OpenCode** (`opencode.rs`) y adaptador **Antigravity** (`agy.rs`) con timeouts.
 - `src/ui/theme.rs` — Activación de Adwaita Dark y CSS multi-distro para consola, chips y puntos de estado.
-- `src/ui/console.rs` — Consola integrada con `gtk::TextView`, colores ANSI, pestañas y entrada interactiva PTY.
+- `src/ui/console.rs` — Consola integrada con `gtk::TextView`, renderizado incremental, colores ANSI, pestañas, redimensionado PTY y entrada interactiva.
+- `src/ui/sidebar.rs` — Filas de la barra lateral de proyectos con conteo de servicios activos.
+- `src/ui/service_row.rs` — Tarjetas de servicios/terminales con controles de inicio/parada/reinicio, chips de comando y enlaces web validados.
+- `src/ui/agent_panel.rs` — Vista dedicada de Agente IA con carga diferida y listado de sesiones en segundo plano.
 - `src/ui/editor.rs` — Diálogo `adw::Dialog` para crear/editar proyectos y terminales con `gtk::FileDialog`.
-- `src/ui/mod.rs` — Ventana principal `adw::ApplicationWindow` + `adw::NavigationSplitView`.
+- `src/ui/mod.rs` — Ventana principal `adw::ApplicationWindow` + `adw::NavigationSplitView` con instancia única `GApplication`.
 
 ## Licencia
 

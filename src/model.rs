@@ -18,8 +18,25 @@ pub struct ProjectConfig {
     pub name: String,
     #[serde(default)]
     pub description: String,
+    /// Carpeta raíz opcional del proyecto (si se omite, se usa la `cwd` del primer servicio).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
     #[serde(default)]
     pub services: Vec<ServiceConfig>,
+}
+
+impl ProjectConfig {
+    /// Devuelve la carpeta de trabajo efectiva del proyecto:
+    /// prioriza `project.cwd` si está configurada y, en su defecto, la del primer servicio con `cwd`.
+    pub fn effective_cwd(&self) -> Option<&str> {
+        if let Some(cwd) = self.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(cwd);
+        }
+        self.services
+            .iter()
+            .map(|svc| svc.cwd.trim())
+            .find(|cwd| !cwd.is_empty())
+    }
 }
 
 /// Cada servicio equivale a una terminal independiente dentro de un proyecto.
@@ -90,6 +107,7 @@ impl AppConfig {
                     id: "mi-backend".into(),
                     name: "Ejemplo Backend + SSH".into(),
                     description: "Plantilla con túnel SSH + servidor de aplicación".into(),
+                    cwd: None,
                     services: vec![
                         ServiceConfig {
                             id: "ssh-tunnel".into(),
@@ -119,6 +137,7 @@ impl AppConfig {
                     id: "mi-frontend".into(),
                     name: "Ejemplo Frontend".into(),
                     description: "Servidor de desarrollo web".into(),
+                    cwd: None,
                     services: vec![ServiceConfig {
                         id: "frontend".into(),
                         name: "Dev Server".into(),
@@ -172,6 +191,38 @@ pub fn slugify(input: &str, fallback: &str) -> String {
     }
 }
 
+/// Valida que una URL de servicio use únicamente los esquemas seguros `http://` o `https://`
+/// con un host no vacío y sin espacios ni caracteres de control.
+pub fn is_allowed_web_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = if let Some(r) = lower.strip_prefix("http://") {
+        r
+    } else if let Some(r) = lower.strip_prefix("https://") {
+        r
+    } else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    if host_port.is_empty() {
+        return false;
+    }
+    if host_port.starts_with('[') {
+        // IPv6 literal: `[::1]` o `[::1]:8080`
+        let Some(end_bracket) = host_port.find(']') else {
+            return false;
+        };
+        end_bracket > 1
+    } else {
+        let host = host_port.split(':').next().unwrap_or("");
+        !host.is_empty()
+    }
+}
+
 fn make_unique(base: &str, existing: &[String]) -> String {
     if !existing.iter().any(|item| item == base) {
         return base.to_string();
@@ -183,5 +234,56 @@ fn make_unique(base: &str, existing: &[String]) -> String {
             return candidate;
         }
         counter += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_web_urls_strictly() {
+        assert!(is_allowed_web_url("http://localhost:8000"));
+        assert!(is_allowed_web_url("https://127.0.0.1:5173/app?a=1#top"));
+        assert!(is_allowed_web_url("http://[::1]:3000"));
+
+        assert!(!is_allowed_web_url(""));
+        assert!(!is_allowed_web_url("http://"));
+        assert!(!is_allowed_web_url("http://:8000"));
+        assert!(!is_allowed_web_url("http://?query=1"));
+        assert!(!is_allowed_web_url("http://@"));
+        assert!(!is_allowed_web_url("http://[]"));
+        assert!(!is_allowed_web_url("file:///etc/passwd"));
+        assert!(!is_allowed_web_url("javascript:alert(1)"));
+        assert!(!is_allowed_web_url("http://localhost:8000/a b"));
+    }
+
+    #[test]
+    fn resolves_effective_cwd_with_fallback() {
+        let mut proj = ProjectConfig {
+            id: "demo".into(),
+            name: "Demo".into(),
+            description: String::new(),
+            cwd: Some("  /srv/root  ".into()),
+            services: vec![ServiceConfig {
+                id: "api".into(),
+                name: "API".into(),
+                cwd: "/srv/api".into(),
+                command: "echo ok".into(),
+                delay_ms: 0,
+                wait_for_port: None,
+                auto_start: true,
+                url: None,
+                env: BTreeMap::new(),
+            }],
+        };
+        assert_eq!(proj.effective_cwd(), Some("/srv/root"));
+
+        proj.cwd = Some("   ".into());
+        assert_eq!(proj.effective_cwd(), Some("/srv/api"));
+
+        proj.cwd = None;
+        proj.services.clear();
+        assert_eq!(proj.effective_cwd(), None);
     }
 }
