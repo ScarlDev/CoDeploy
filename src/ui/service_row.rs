@@ -9,15 +9,27 @@ use crate::pty_manager::{ProcessManager, ServiceKey};
 use crate::ui::console::{status_dot_css_class, status_pill_info};
 use crate::ui::theme;
 
+#[derive(Clone)]
+pub struct ServiceRowCallbacks {
+    pub on_select_service: Rc<dyn Fn(String)>,
+    pub on_select_and_refresh: Rc<dyn Fn(String)>,
+    pub on_refresh: Rc<dyn Fn()>,
+    pub on_notify: Rc<dyn Fn(&str)>,
+}
+
 pub fn build_service_row(
     project_id: &str,
     service: &ServiceConfig,
     selected_service_id: Option<&str>,
     manager: Rc<RefCell<ProcessManager>>,
-    on_select_service: Rc<dyn Fn(String)>,
-    on_refresh: Rc<dyn Fn()>,
-    on_notify: Rc<dyn Fn(&str)>,
-) -> gtk::ListBoxRow {
+    callbacks: ServiceRowCallbacks,
+) -> (gtk::ListBoxRow, gtk::Button) {
+    let ServiceRowCallbacks {
+        on_select_service,
+        on_select_and_refresh,
+        on_refresh,
+        on_notify,
+    } = callbacks;
     let key = ServiceKey::new(project_id, &service.id);
     let status = manager.borrow().status(&key);
     let is_active = status.is_active();
@@ -124,10 +136,10 @@ pub fn build_service_row(
             let mgr = manager.clone();
             let pid = project_id.to_string();
             let svc = service.clone();
-            let sel = on_select_service.clone();
+            let sel_refresh = on_select_and_refresh.clone();
             restart_btn.connect_clicked(move |_| {
                 mgr.borrow_mut().restart_service(&pid, &svc);
-                sel(svc.id.clone());
+                sel_refresh(svc.id.clone());
             });
         }
 
@@ -143,10 +155,10 @@ pub fn build_service_row(
             let mgr = manager.clone();
             let pid = project_id.to_string();
             let svc = service.clone();
-            let sel = on_select_service.clone();
+            let sel_refresh = on_select_and_refresh.clone();
             start_btn.connect_clicked(move |_| {
                 mgr.borrow_mut().start_service(&pid, &svc);
-                sel(svc.id.clone());
+                sel_refresh(svc.id.clone());
             });
         }
         top_row.append(&start_btn);
@@ -167,7 +179,7 @@ pub fn build_service_row(
                 notify("URL bloqueada: solo se permiten enlaces http:// o https://.");
                 return;
             }
-            if let Err(err) = open::that(&url_clone) {
+            if let Err(err) = open::that_detached(&url_clone) {
                 notify(&format!("No se pudo abrir {url_clone}: {err}"));
             }
         });
@@ -249,5 +261,5 @@ pub fn build_service_row(
     outer.append(&meta_line);
 
     row.set_child(Some(&outer));
-    row
+    (row, console_btn)
 }

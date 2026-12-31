@@ -94,6 +94,9 @@ impl AppConfig {
                 };
                 service.id = make_unique(&s_base, &used_service_ids);
                 used_service_ids.push(service.id.clone());
+                if service.wait_for_port == Some(0) {
+                    service.wait_for_port = None;
+                }
             }
         }
     }
@@ -162,8 +165,8 @@ pub fn slugify(input: &str, fallback: &str) -> String {
     let mut slug = String::new();
     let mut last_dash = false;
 
-    for ch in input.chars() {
-        let mapped = match ch.to_ascii_lowercase() {
+    for ch in input.chars().flat_map(char::to_lowercase) {
+        let mapped = match ch {
             'á' | 'à' | 'ä' | 'â' => Some('a'),
             'é' | 'è' | 'ë' | 'ê' => Some('e'),
             'í' | 'ì' | 'ï' | 'î' => Some('i'),
@@ -207,20 +210,44 @@ pub fn is_allowed_web_url(url: &str) -> bool {
         return false;
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host_port = authority.rsplit('@').next().unwrap_or("");
-    if host_port.is_empty() {
+    if authority.is_empty() || authority.contains('@') {
         return false;
     }
+    let host_port = authority;
     if host_port.starts_with('[') {
         // IPv6 literal: `[::1]` o `[::1]:8080`
         let Some(end_bracket) = host_port.find(']') else {
             return false;
         };
-        end_bracket > 1
+        let ipv6_inner = &host_port[1..end_bracket];
+        if ipv6_inner.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        let after = &host_port[end_bracket + 1..];
+        if after.is_empty() {
+            true
+        } else if let Some(port_str) = after.strip_prefix(':') {
+            port_str.parse::<u16>().is_ok_and(|p| p > 0)
+        } else {
+            false
+        }
+    } else if let Some((host, port_str)) = host_port.split_once(':') {
+        is_valid_hostname(host) && port_str.parse::<u16>().is_ok_and(|p| p > 0)
     } else {
-        let host = host_port.split(':').next().unwrap_or("");
-        !host.is_empty()
+        is_valid_hostname(host_port)
     }
+}
+
+fn is_valid_hostname(host: &str) -> bool {
+    !host.is_empty()
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+        && !host.starts_with('-')
+        && !host.ends_with('-')
+        && !host.contains("..")
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
 }
 
 fn make_unique(base: &str, existing: &[String]) -> String {
@@ -253,9 +280,19 @@ mod tests {
         assert!(!is_allowed_web_url("http://?query=1"));
         assert!(!is_allowed_web_url("http://@"));
         assert!(!is_allowed_web_url("http://[]"));
+        assert!(!is_allowed_web_url("http://[not-ipv6]:3000"));
+        assert!(!is_allowed_web_url("http://[::1]garbage"));
+        assert!(!is_allowed_web_url("http://localhost:notaport"));
+        assert!(!is_allowed_web_url("http://localhost:0"));
+        assert!(!is_allowed_web_url("http://localhost:99999"));
         assert!(!is_allowed_web_url("file:///etc/passwd"));
         assert!(!is_allowed_web_url("javascript:alert(1)"));
         assert!(!is_allowed_web_url("http://localhost:8000/a b"));
+        assert!(!is_allowed_web_url("http://user:pass@localhost:8000"));
+        assert!(!is_allowed_web_url("http://evil.com@localhost:8000"));
+        assert!(!is_allowed_web_url("http://-invalid.local:8000"));
+        assert!(!is_allowed_web_url("http://bad..host:8000"));
+        assert!(!is_allowed_web_url("http://host\"quote:8000"));
     }
 
     #[test]
@@ -285,5 +322,40 @@ mod tests {
         proj.cwd = None;
         proj.services.clear();
         assert_eq!(proj.effective_cwd(), None);
+    }
+
+    #[test]
+    fn normalize_ids_sanitizes_zero_wait_for_port() {
+        let mut cfg = AppConfig {
+            projects: vec![ProjectConfig {
+                id: "demo".into(),
+                name: "Demo".into(),
+                description: String::new(),
+                cwd: None,
+                services: vec![ServiceConfig {
+                    id: "api".into(),
+                    name: "API".into(),
+                    cwd: "/tmp".into(),
+                    command: "echo ok".into(),
+                    delay_ms: 0,
+                    wait_for_port: Some(0),
+                    auto_start: true,
+                    url: None,
+                    env: BTreeMap::new(),
+                }],
+            }],
+        };
+        cfg.normalize_ids();
+        assert_eq!(cfg.projects[0].services[0].wait_for_port, None);
+    }
+
+    #[test]
+    fn slugify_normalizes_uppercase_accents_and_enie() {
+        assert_eq!(
+            slugify("Árbol Ñandú — Éxito Útil", "fallback"),
+            "arbol-nandu-exito-util"
+        );
+        assert_eq!(slugify("Óscar Íñigo", "fallback"), "oscar-inigo");
+        assert_eq!(slugify("   !!!   ", "fallback"), "fallback");
     }
 }

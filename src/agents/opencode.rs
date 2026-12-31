@@ -1,13 +1,11 @@
-use std::env;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde_json::Value;
 
 use crate::agents::{
-    AGENT_LIST_TIMEOUT, AgentAction, AgentError, AgentSession, CliAgent, format_timestamp_ms,
-    now_unix_ms, run_command_with_timeout,
+    AgentAction, AgentError, AgentSession, CliAgent, format_timestamp_ms, now_unix_ms,
+    resolve_agent_binary, run_agent_list_command,
 };
-use crate::terminal_launcher;
 
 const OPENCODE_BIN: &str = "opencode";
 
@@ -22,24 +20,11 @@ impl OpenCodeAgent {
 
     /// Resuelve el ejecutable `opencode` revisando `PATH` y ubicaciones comunes de instalación.
     fn resolve_binary() -> Option<String> {
-        if terminal_launcher::find_in_path(OPENCODE_BIN).is_some() {
-            return Some(OPENCODE_BIN.to_string());
-        }
-
-        if let Ok(home) = env::var("HOME") {
-            let candidates = [
-                PathBuf::from(&home).join(".opencode/bin/opencode"),
-                PathBuf::from(&home).join(".local/bin/opencode"),
-            ];
-            for path in candidates {
-                let path_str = path.to_string_lossy().into_owned();
-                if terminal_launcher::find_in_path(&path_str).is_some() {
-                    return Some(path_str);
-                }
-            }
-        }
-
-        None
+        resolve_agent_binary(
+            OPENCODE_BIN,
+            &[".opencode/bin/opencode", ".local/bin/opencode"],
+            &[],
+        )
     }
 }
 
@@ -65,39 +50,16 @@ impl CliAgent for OpenCodeAgent {
     }
 
     fn list_sessions(&self, cwd: &Path, limit: usize) -> Result<Vec<AgentSession>, AgentError> {
-        if !cwd.is_dir() {
-            return Err(AgentError::InvalidDirectory(cwd.display().to_string()));
-        }
-
-        let binary = Self::resolve_binary().ok_or_else(|| AgentError::NotInstalled {
-            agent_name: self.display_name().to_string(),
-            binary: OPENCODE_BIN.to_string(),
-        })?;
-
         let limit_str = limit.max(1).to_string();
         let cmd_label = self.list_command_label(limit);
-        let output = run_command_with_timeout(
-            &binary,
+        let stdout = run_agent_list_command(
+            Self::resolve_binary(),
             &["session", "list", "-n", &limit_str, "--format", "json"],
             cwd,
-            AGENT_LIST_TIMEOUT,
             self.display_name(),
             OPENCODE_BIN,
             &cmd_label,
         )?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            let detail = if stderr.is_empty() { stdout } else { stderr };
-            return Err(AgentError::CommandFailed {
-                command: cmd_label,
-                code: output.status.code(),
-                stderr: detail,
-            });
-        }
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
         parse_sessions_json(&stdout, now_unix_ms())
     }
 
@@ -193,8 +155,10 @@ fn extract_date(obj: &Value, now_ms: i64) -> (Option<i64>, String) {
             let ts_ms = normalize_unix_ms(num);
             return (Some(ts_ms), format_timestamp_ms(ts_ms, now_ms));
         }
-        if let Some(num) = candidate.as_u64() {
-            let ts_ms = normalize_unix_ms(num as i64);
+        if let Some(num) = candidate.as_u64()
+            && let Ok(signed) = i64::try_from(num)
+        {
+            let ts_ms = normalize_unix_ms(signed);
             return (Some(ts_ms), format_timestamp_ms(ts_ms, now_ms));
         }
         if let Some(text) = candidate.as_str() {
@@ -215,7 +179,7 @@ fn extract_date(obj: &Value, now_ms: i64) -> (Option<i64>, String) {
 
 fn normalize_unix_ms(raw: i64) -> i64 {
     // Si parece estar en segundos (menor que ~año 2001 en ms), convertimos a ms.
-    if raw.abs() < 1_000_000_000_000 {
+    if raw.unsigned_abs() < 1_000_000_000_000 {
         raw.saturating_mul(1000)
     } else {
         raw

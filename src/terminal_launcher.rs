@@ -60,8 +60,8 @@ fn is_executable_file(path: &Path) -> bool {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
+        use nix::unistd::{AccessFlags, access};
+        access(path, AccessFlags::X_OK).is_ok()
     }
     #[cfg(not(unix))]
     {
@@ -71,14 +71,20 @@ fn is_executable_file(path: &Path) -> bool {
 
 /// Recolecta sin bloquear cualquier proceso de terminal externo que ya haya finalizado
 /// para evitar procesos zombi (`<defunct>`) sin crear hilos adicionales.
-pub fn reap_spawned_terminals() {
-    let store = SPAWNED_TERMINALS.get_or_init(|| Mutex::new(Vec::new()));
+/// Devuelve `true` si todavía quedan procesos activos por recolectar.
+pub fn reap_spawned_terminals() -> bool {
+    let Some(store) = SPAWNED_TERMINALS.get() else {
+        return false;
+    };
     if let Ok(mut children) = store.lock() {
         children.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
         if children.is_empty() {
             children.shrink_to_fit();
+            return false;
         }
+        return true;
     }
+    false
 }
 
 fn track_spawned_terminal(child: Child) {
@@ -89,12 +95,75 @@ fn track_spawned_terminal(child: Child) {
     }
 }
 
+fn split_shell_words(raw: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut in_word = false;
+    let mut quote: Option<char> = None;
+    let mut chars = raw.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            Some('"') => {
+                if ch == '"' {
+                    quote = None;
+                } else if ch == '\\'
+                    && let Some(&next) = chars.peek()
+                    && matches!(next, '"' | '\\' | '$' | '`')
+                {
+                    current.push(chars.next().unwrap());
+                } else {
+                    current.push(ch);
+                }
+            }
+            None => match ch {
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    in_word = true;
+                }
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                        in_word = true;
+                    }
+                }
+                c if c.is_whitespace() => {
+                    if in_word {
+                        words.push(std::mem::take(&mut current));
+                        in_word = false;
+                    }
+                }
+                c => {
+                    current.push(c);
+                    in_word = true;
+                }
+            },
+            Some(_) => unreachable!(),
+        }
+    }
+
+    if quote.is_some() {
+        return None;
+    }
+    if in_word {
+        words.push(current);
+    }
+    Some(words)
+}
+
 fn parse_terminal_env(raw: &str) -> Option<(String, Vec<String>)> {
-    let mut parts = raw.split_whitespace();
+    let mut parts = split_shell_words(raw)?.into_iter();
     let program = parts.next()?;
-    find_in_path(program)?;
-    let prefix_args: Vec<String> = parts.map(str::to_string).collect();
-    Some((program.to_string(), prefix_args))
+    find_in_path(&program)?;
+    let prefix_args: Vec<String> = parts.collect();
+    Some((program, prefix_args))
 }
 
 /// Detecta el emulador de terminal disponible en el sistema (con argumentos prefijo si `$TERMINAL` los incluye).
@@ -135,19 +204,27 @@ pub fn build_terminal_launch_with_prefix(
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or(terminal);
-    let basename = if raw_basename == "flatpak" {
+    let normalized_basename = if raw_basename == "flatpak" {
         prefix_args
             .iter()
             .rev()
             .find(|a| a.contains('.'))
-            .and_then(|app_id| app_id.rsplit('.').next())
-            .unwrap_or(raw_basename)
+            .map(|app_id| match app_id.as_str() {
+                "org.gnome.Console" => "kgx".to_string(),
+                "org.gnome.Terminal" => "gnome-terminal".to_string(),
+                _ => app_id
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or(raw_basename)
+                    .to_ascii_lowercase(),
+            })
+            .unwrap_or_else(|| raw_basename.to_ascii_lowercase())
     } else {
-        raw_basename
+        raw_basename.to_ascii_lowercase()
     };
 
     let mut args = prefix_args.to_vec();
-    match basename {
+    match normalized_basename.as_str() {
         "kitty" => {
             args.push("--directory".into());
             args.push(cwd_str);
@@ -417,6 +494,42 @@ mod tests {
                 "opencode"
             ]
         );
+
+        let flatpak_ptyxis = build_terminal_launch_with_prefix(
+            "flatpak",
+            &["run".into(), "app.devsuite.Ptyxis".into()],
+            cwd,
+            &cmd,
+        );
+        assert_eq!(
+            flatpak_ptyxis.args,
+            vec![
+                "run",
+                "app.devsuite.Ptyxis",
+                "--working-directory",
+                "/home/dev/app",
+                "--",
+                "opencode"
+            ]
+        );
+
+        let flatpak_console = build_terminal_launch_with_prefix(
+            "flatpak",
+            &["run".into(), "org.gnome.Console".into()],
+            cwd,
+            &cmd,
+        );
+        assert_eq!(
+            flatpak_console.args,
+            vec![
+                "run",
+                "org.gnome.Console",
+                "--working-directory",
+                "/home/dev/app",
+                "--",
+                "opencode"
+            ]
+        );
     }
 
     #[test]
@@ -443,5 +556,19 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         panic!("el proceso hijo finalizado debió recolectarse sin quedar zombi");
+    }
+
+    #[test]
+    fn splits_quoted_terminal_env_words_cleanly() {
+        assert_eq!(
+            split_shell_words("'/opt/my term/bin' --title \"CoDeploy Term\" --single-instance"),
+            Some(vec![
+                "/opt/my term/bin".to_string(),
+                "--title".to_string(),
+                "CoDeploy Term".to_string(),
+                "--single-instance".to_string(),
+            ])
+        );
+        assert_eq!(split_shell_words("kitty --title 'unclosed"), None);
     }
 }

@@ -14,17 +14,17 @@ Compatible con cualquier entorno de escritorio (**GNOME, KDE Plasma, XFCE, Cinna
 
 ## Características
 
-- **Interfaz oscura moderna y nativa (Adwaita Dark):** panel dividido con buscador, tarjetas de servicios limpias, diálogos nativos, notificaciones *toast* y un binario optimizado de apenas **~1.1 MB**.
+- **Interfaz oscura moderna y nativa (Adwaita Dark):** panel dividido con buscador, tarjetas de servicios limpias, diálogos nativos, notificaciones *toast* y un binario optimizado de apenas **~1.3 MB**.
 - **Proyectos con múltiples terminales (servicios):** agrupa varios comandos dentro de un mismo proyecto (por ejemplo, túnel SSH + backend) y arráncalos con un clic.
 - **Espera inteligente por puerto TCP (`wait_for_port`) y retardo (`delay_ms`):** haz que tu backend espere automáticamente a que el túnel SSH abra un puerto local (ej. `5433`) antes de iniciar.
-- **Consola PTY integrada en vivo:** colores ANSI reales (con soporte limpio para secuencias 256/TrueColor), pestañas por servicio, renderizado incremental que conserva la selección de texto, auto-scroll, `Ctrl+C`, copiar logs y entrada interactiva con modo **candado (SSH)** para ocultar contraseñas.
+- **Consola PTY integrada en vivo:** colores ANSI estándar (con filtrado limpio de secuencias 256/TrueColor), pestañas por servicio, renderizado incremental que conserva la selección de texto, auto-scroll, `Ctrl+C`, copiar logs y entrada interactiva con modo **candado (SSH)** para ocultar contraseñas.
 - **Integración con Agentes IA CLI:** pestaña dedicada para listar, iniciar, continuar y reanudar conversaciones de **OpenCode (`opencode`)** y **Antigravity (`agy`)** directamente en la terminal de tu sistema en la carpeta del proyecto.
 - **Editor visual + `projects.toml`:** crea, edita, reordena y elimina proyectos y terminales desde la app (con guardado atómico) o editando `~/.config/codeploy/projects.toml` directamente.
 - **Apagado limpio:** termina de forma síncrona el grupo completo de procesos (`PGID`) al cerrar la ventana para evitar puertos ocupados o túneles huérfanos.
 
 ## Requisitos de compilación
 
-- Rust (`rustup` / `cargo`, edición 2024) y compilador C (`gcc`).
+- Rust (`rustup` / `cargo` >= 1.85, edición 2024) y compilador C (`gcc`).
 - Librerías de desarrollo **GTK4 (>= 4.12)** y **Libadwaita (>= 1.5)**:
   - **Arch Linux:** `sudo pacman -S --needed base-devel pkgconf gtk4 libadwaita`
   - **Fedora:** `sudo dnf install -y gcc pkgconf-pkg-config gtk4-devel libadwaita-devel`
@@ -33,7 +33,7 @@ Compatible con cualquier entorno de escritorio (**GNOME, KDE Plasma, XFCE, Cinna
 ## Instalación rápida (cualquier escritorio Linux)
 
 ```bash
-git clone <URL_DEL_REPOSITORIO>
+git clone https://github.com/ScarlDev/CoDeploy.git
 cd CoDeploy
 ./install.sh
 ```

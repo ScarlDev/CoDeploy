@@ -22,7 +22,6 @@ pub fn build_sidebar_row(
     total_count: usize,
 ) -> gtk::ListBoxRow {
     let row = gtk::ListBoxRow::new();
-    row.set_widget_name(&project.id);
 
     let hbox = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     hbox.set_margin_top(8);

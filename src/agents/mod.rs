@@ -1,11 +1,12 @@
 pub mod agy;
 pub mod opencode;
 
+use std::env;
 use std::fmt;
 use std::io::{ErrorKind, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -150,7 +151,9 @@ impl AgentRegistry {
         cwd: &Path,
         action: &AgentAction,
     ) -> Result<String, AgentError> {
-        let agent = self.get(agent_id).unwrap_or_else(|| self.default_agent());
+        let agent = self
+            .get(agent_id)
+            .ok_or_else(|| AgentError::LaunchError(format!("Agente desconocido: '{agent_id}'.")))?;
         if !cwd.is_dir() {
             return Err(AgentError::InvalidDirectory(cwd.display().to_string()));
         }
@@ -179,6 +182,79 @@ impl AgentRegistry {
 
         terminal_launcher::launch_in_system_terminal(cwd, &cmd).map_err(AgentError::LaunchError)
     }
+}
+
+/// Resuelve un ejecutable CLI buscando primero en `PATH` y luego en rutas comunes bajo `$HOME` o absolutas.
+pub(crate) fn resolve_agent_binary(
+    binary_name: &str,
+    home_rel_candidates: &[&str],
+    abs_candidates: &[&str],
+) -> Option<String> {
+    if terminal_launcher::find_in_path(binary_name).is_some() {
+        return Some(binary_name.to_string());
+    }
+
+    let mut candidates = Vec::new();
+    if let Ok(home) = env::var("HOME") {
+        let home_dir = PathBuf::from(home);
+        for rel in home_rel_candidates {
+            candidates.push(home_dir.join(rel));
+        }
+    }
+    for abs in abs_candidates {
+        candidates.push(PathBuf::from(abs));
+    }
+
+    for path in candidates {
+        let path_str = path.to_string_lossy().into_owned();
+        if terminal_launcher::find_in_path(&path_str).is_some() {
+            return Some(path_str);
+        }
+    }
+
+    None
+}
+
+/// Ejecuta un comando de listado de sesiones de un agente, validando `cwd`, binario y código de salida.
+pub(crate) fn run_agent_list_command(
+    resolved_binary: Option<String>,
+    args: &[&str],
+    cwd: &Path,
+    agent_name: &str,
+    binary_name: &str,
+    cmd_label: &str,
+) -> Result<String, AgentError> {
+    if !cwd.is_dir() {
+        return Err(AgentError::InvalidDirectory(cwd.display().to_string()));
+    }
+
+    let binary = resolved_binary.ok_or_else(|| AgentError::NotInstalled {
+        agent_name: agent_name.to_string(),
+        binary: binary_name.to_string(),
+    })?;
+
+    let output = run_command_with_timeout(
+        &binary,
+        args,
+        cwd,
+        AGENT_LIST_TIMEOUT,
+        agent_name,
+        binary_name,
+        cmd_label,
+    )?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let detail = if stderr.is_empty() { stdout } else { stderr };
+        return Err(AgentError::CommandFailed {
+            command: cmd_label.to_string(),
+            code: output.status.code(),
+            stderr: detail,
+        });
+    }
+
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 /// Ejecuta un comando CLI con límite de tiempo para evitar hilos colgados si el agente no responde.
@@ -217,19 +293,23 @@ pub(crate) fn run_command_with_timeout(
         }
     })?;
 
-    let stdout_handle = child.stdout.take().map(|pipe| {
+    let stdout_rx = child.stdout.take().map(|pipe| {
+        let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
             let mut buf = Vec::new();
             let _ = pipe.take(MAX_AGENT_OUTPUT_BYTES).read_to_end(&mut buf);
-            buf
-        })
+            let _ = tx.send(buf);
+        });
+        rx
     });
-    let stderr_handle = child.stderr.take().map(|pipe| {
+    let stderr_rx = child.stderr.take().map(|pipe| {
+        let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
             let mut buf = Vec::new();
             let _ = pipe.take(MAX_AGENT_OUTPUT_BYTES).read_to_end(&mut buf);
-            buf
-        })
+            let _ = tx.send(buf);
+        });
+        rx
     });
 
     let deadline = Instant::now() + timeout;
@@ -263,18 +343,37 @@ pub(crate) fn run_command_with_timeout(
         }
     };
 
-    let stdout = stdout_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let stderr = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
+    let stdout = collect_pipe_with_deadline(stdout_rx, &mut child, deadline);
+    let stderr = collect_pipe_with_deadline(stderr_rx, &mut child, deadline);
 
     Ok(Output {
         status,
         stdout,
         stderr,
     })
+}
+
+fn collect_pipe_with_deadline(
+    rx: Option<mpsc::Receiver<Vec<u8>>>,
+    child: &mut std::process::Child,
+    deadline: Instant,
+) -> Vec<u8> {
+    let Some(rx) = rx else {
+        return Vec::new();
+    };
+    let wait = deadline
+        .saturating_duration_since(Instant::now())
+        .max(Duration::from_millis(150));
+    match rx.recv_timeout(wait) {
+        Ok(buf) => buf,
+        Err(_) => {
+            // Un proceso nieto heredó el descriptor del pipe y lo mantiene abierto:
+            // limpiamos el grupo de procesos y damos un breve margen para leer lo pendiente.
+            kill_child_tree(child);
+            rx.recv_timeout(Duration::from_millis(150))
+                .unwrap_or_default()
+        }
+    }
 }
 
 fn kill_child_tree(child: &mut std::process::Child) {
@@ -301,7 +400,7 @@ pub fn now_unix_ms() -> i64 {
 
 /// Formatea un timestamp Unix en milisegundos de forma legible (relativa reciente o `YYYY-MM-DD`).
 pub fn format_timestamp_ms(ts_ms: i64, now_ms: i64) -> String {
-    let diff_secs = (now_ms - ts_ms) / 1000;
+    let diff_secs = now_ms.saturating_sub(ts_ms) / 1000;
     if (0..60).contains(&diff_secs) {
         return "hace un momento".into();
     }
@@ -397,5 +496,38 @@ mod tests {
         )
         .expect_err("should time out");
         assert!(matches!(err, AgentError::CommandFailed { .. }));
+    }
+
+    #[test]
+    fn command_with_inherited_pipe_grandchild_does_not_hang_past_deadline() {
+        let start = Instant::now();
+        let out = run_command_with_timeout(
+            "/bin/sh",
+            &["-c", "echo listo; sleep 10 &"],
+            Path::new("/tmp"),
+            Duration::from_millis(200),
+            "TestAgent",
+            "sh",
+            "sh -c grandchild",
+        )
+        .expect("el comando padre sale con éxito sin colgarse");
+        assert!(out.status.success());
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "no debe quedar bloqueado esperando un nieto con stdout heredado"
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_agent_id_without_silent_fallback() {
+        let registry = AgentRegistry::new();
+        let err = registry
+            .launch_in_terminal(
+                "agente-inexistente",
+                Path::new("/tmp"),
+                &AgentAction::NewSession,
+            )
+            .expect_err("unknown agent id should fail");
+        assert!(matches!(err, AgentError::LaunchError(msg) if msg.contains("agente-inexistente")));
     }
 }

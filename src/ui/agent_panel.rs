@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
@@ -15,6 +16,7 @@ use crate::terminal_launcher;
 use crate::ui::theme;
 
 const MAX_SESSIONS_TO_LIST: usize = 10;
+static REAP_TIMER_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Estado de carga en segundo plano de las sesiones del agente CLI para el proyecto activo.
 #[derive(Debug, Clone)]
@@ -89,10 +91,13 @@ impl AgentPanelController {
         &self.selected_agent_id
     }
 
-    pub fn set_selected_agent(&mut self, agent_id: &str) {
+    pub fn set_selected_agent(&mut self, agent_id: &str) -> bool {
         if self.selected_agent_id != agent_id && self.registry.get(agent_id).is_some() {
             self.selected_agent_id = agent_id.to_string();
             self.loaded_key = None;
+            true
+        } else {
+            false
         }
     }
 
@@ -273,8 +278,9 @@ pub fn build_agent_view(
             let refresh = on_refresh.clone();
             btn.connect_clicked(move |b| {
                 if b.is_active() {
-                    ctrl.borrow_mut().set_selected_agent(agent_id);
-                    refresh();
+                    if ctrl.borrow_mut().set_selected_agent(agent_id) {
+                        refresh();
+                    }
                 } else {
                     b.set_active(true);
                 }
@@ -389,10 +395,15 @@ pub fn build_agent_view(
     root.append(&top_surface);
 
     // --- LISTA DE CONVERSACIONES (ocupa toda la altura restante) ---
+    let scope_note = if selected_agent_id == "agy" {
+        " (historial global de agy; se reanuda en la carpeta del proyecto)"
+    } else {
+        ""
+    };
     let sessions_description = match &state {
         SessionsLoadState::Loaded(list) if !list.is_empty() => {
             format!(
-                "{} {} · Haz clic en una conversación para reanudarla en tu terminal",
+                "{} {} · Haz clic en una conversación para reanudarla en tu terminal{scope_note}",
                 list.len(),
                 if list.len() == 1 {
                     "sesión"
@@ -401,7 +412,7 @@ pub fn build_agent_view(
                 }
             )
         }
-        _ => format!("Historial reciente de {agent_name}"),
+        _ => format!("Historial reciente de {agent_name}{scope_note}"),
     };
 
     let group = adw::PreferencesGroup::builder()
@@ -591,12 +602,81 @@ fn launch_with_toast(
                 }
             };
             on_notify(&desc);
-            glib::timeout_add_seconds_local_once(2, || {
-                terminal_launcher::reap_spawned_terminals();
-            });
+            if !REAP_TIMER_ACTIVE.swap(true, Ordering::AcqRel) {
+                glib::timeout_add_seconds_local(5, || {
+                    if terminal_launcher::reap_spawned_terminals() {
+                        glib::ControlFlow::Continue
+                    } else {
+                        REAP_TIMER_ACTIVE.store(false, Ordering::Release);
+                        glib::ControlFlow::Break
+                    }
+                });
+            }
         }
         Err(err) => {
             on_notify(&err.to_string());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn controller_discards_stale_responses_and_invalidates_cleanly() {
+        let mut ctrl = AgentPanelController::new();
+        ctrl.request_id = 5;
+
+        ctrl.tx
+            .send(SessionsResponse {
+                request_id: 4,
+                result: Ok(vec![AgentSession {
+                    id: "old".into(),
+                    title: "Vieja".into(),
+                    updated_at_ms: None,
+                    date_label: "ayer".into(),
+                }]),
+            })
+            .unwrap();
+        assert!(
+            !ctrl.poll(),
+            "respuestas con request_id antiguo deben descartarse"
+        );
+        assert!(matches!(ctrl.state(), SessionsLoadState::Idle));
+
+        ctrl.tx
+            .send(SessionsResponse {
+                request_id: 5,
+                result: Ok(vec![AgentSession {
+                    id: "fresh".into(),
+                    title: "Actual".into(),
+                    updated_at_ms: None,
+                    date_label: "hace 1 min".into(),
+                }]),
+            })
+            .unwrap();
+        assert!(ctrl.poll());
+        assert!(
+            matches!(ctrl.state(), SessionsLoadState::Loaded(list) if list.len() == 1 && list[0].id == "fresh")
+        );
+
+        ctrl.invalidate();
+        assert!(matches!(ctrl.state(), SessionsLoadState::Idle));
+        assert!(ctrl.loaded_key.is_none());
+    }
+
+    #[test]
+    fn controller_switches_known_agent_and_rejects_unknown() {
+        let mut ctrl = AgentPanelController::new();
+        assert!(!ctrl.set_selected_agent("desconocido"));
+        let other = if ctrl.selected_agent_id() == "agy" {
+            "opencode"
+        } else {
+            "agy"
+        };
+        assert!(ctrl.set_selected_agent(other));
+        assert_eq!(ctrl.selected_agent_id(), other);
+        assert!(!ctrl.set_selected_agent(other));
     }
 }

@@ -177,9 +177,15 @@ pub fn init_gnome_dark_theme() {
 
 /// Acorta `/home/usuario/...` a `~/...` para mostrar rutas limpias en filas de GNOME.
 pub fn shorten_home_path(path: &str) -> String {
-    if let Ok(home) = std::env::var("HOME")
-        && !home.is_empty()
-        && let Some(rest) = path.strip_prefix(&home)
+    if let Ok(home) = std::env::var("HOME") {
+        return shorten_path_with_home(path, &home);
+    }
+    path.to_string()
+}
+
+fn shorten_path_with_home(path: &str, home: &str) -> String {
+    if !home.is_empty()
+        && let Some(rest) = path.strip_prefix(home)
     {
         if rest.is_empty() {
             return "~".to_string();
@@ -189,4 +195,23 @@ pub fn shorten_home_path(path: &str) -> String {
         }
     }
     path.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shortens_home_prefix_without_matching_sibling_directories() {
+        assert_eq!(shorten_path_with_home("/home/dev", "/home/dev"), "~");
+        assert_eq!(
+            shorten_path_with_home("/home/dev/Proyectos/CoDeploy", "/home/dev"),
+            "~/Proyectos/CoDeploy"
+        );
+        assert_eq!(
+            shorten_path_with_home("/home/dev2/app", "/home/dev"),
+            "/home/dev2/app"
+        );
+        assert_eq!(shorten_path_with_home("/var/log", "/home/dev"), "/var/log");
+    }
 }

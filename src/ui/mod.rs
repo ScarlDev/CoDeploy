@@ -22,7 +22,7 @@ use crate::terminal_launcher;
 use crate::ui::agent_panel::{AgentPanelController, build_agent_view};
 use crate::ui::console::ConsolePanel;
 use crate::ui::editor::{EditorMode, ProjectDraft, present_project_editor};
-use crate::ui::service_row::build_service_row;
+use crate::ui::service_row::{ServiceRowCallbacks, build_service_row};
 use crate::ui::sidebar::{build_sidebar_row, count_active_services};
 
 const APP_ID: &str = "dev.codeploy.CoDeploy";
@@ -33,6 +33,7 @@ type WeakRefreshSlot = Weak<RefCell<Option<Rc<dyn Fn()>>>>;
 struct AppState {
     config_path: PathBuf,
     config: AppConfig,
+    config_load_error: Option<String>,
     selected_project_id: Option<String>,
     selected_service_id: Option<String>,
     filter_query: String,
@@ -53,6 +54,10 @@ impl AppState {
 #[derive(Clone)]
 struct UiHandles {
     sidebar_list: gtk::ListBox,
+    sidebar_project_ids: Rc<RefCell<Vec<String>>>,
+    add_project_btn: gtk::Button,
+    empty_create_btn: gtk::Button,
+    config_error_banner: adw::Banner,
     content_title: adw::WindowTitle,
     start_all_btn: gtk::Button,
     stop_all_btn: gtk::Button,
@@ -62,6 +67,7 @@ struct UiHandles {
     project_view_stack: adw::ViewStack,
     main_stack: gtk::Stack,
     services_box: gtk::Box,
+    service_console_buttons: Rc<RefCell<Vec<(String, gtk::Button)>>>,
     agent_container: gtk::Box,
     console: ConsolePanel,
 }
@@ -107,6 +113,7 @@ fn build_main_window(app: &adw::Application, config_path: PathBuf) {
     let state = Rc::new(RefCell::new(AppState {
         config_path: config_path.clone(),
         config: initial_config,
+        config_load_error: initial_error.clone(),
         selected_project_id: first_project_id,
         selected_service_id: first_service_id,
         filter_query: String::new(),
@@ -235,6 +242,13 @@ fn build_main_window(app: &adw::Application, config_path: PathBuf) {
     content_header.pack_end(&edit_btn);
     content_toolbar.add_top_bar(&content_header);
 
+    let config_error_banner = adw::Banner::builder()
+        .button_label("Recargar")
+        .action_name("win.reload-config")
+        .revealed(false)
+        .build();
+    content_toolbar.add_top_bar(&config_error_banner);
+
     // Pestañas nativas Libadwaita para alternar sin scroll entre Servicios y Agente IA.
     let project_view_stack = adw::ViewStack::new();
     let view_switcher = adw::ViewSwitcher::builder()
@@ -288,14 +302,20 @@ fn build_main_window(app: &adw::Application, config_path: PathBuf) {
         .build();
 
     // Panel inferior: consola PTY integrada.
-    let services_refresh_slot: RefreshSlot = Rc::new(RefCell::new(None));
+    let console_select_slot: RefreshSlot = Rc::new(RefCell::new(None));
     let runtime_refresh_slot: RefreshSlot = Rc::new(RefCell::new(None));
     let on_select_service: Rc<dyn Fn(String)> = {
         let st = state.clone();
-        let rs: WeakRefreshSlot = Rc::downgrade(&services_refresh_slot);
+        let cs: WeakRefreshSlot = Rc::downgrade(&console_select_slot);
         Rc::new(move |service_id: String| {
-            st.borrow_mut().selected_service_id = Some(service_id);
-            if let Some(slot) = rs.upgrade()
+            {
+                let mut s = st.borrow_mut();
+                if s.selected_service_id.as_deref() == Some(service_id.as_str()) {
+                    return;
+                }
+                s.selected_service_id = Some(service_id);
+            }
+            if let Some(slot) = cs.upgrade()
                 && let Some(f) = slot.borrow().as_ref().cloned()
             {
                 f();
@@ -358,6 +378,10 @@ fn build_main_window(app: &adw::Application, config_path: PathBuf) {
 
     let handles = UiHandles {
         sidebar_list: sidebar_list.clone(),
+        sidebar_project_ids: Rc::new(RefCell::new(Vec::new())),
+        add_project_btn: add_project_btn.clone(),
+        empty_create_btn: empty_create_btn.clone(),
+        config_error_banner,
         content_title,
         start_all_btn: start_all_btn.clone(),
         stop_all_btn: stop_all_btn.clone(),
@@ -367,6 +391,7 @@ fn build_main_window(app: &adw::Application, config_path: PathBuf) {
         project_view_stack: project_view_stack.clone(),
         main_stack,
         services_box,
+        service_console_buttons: Rc::new(RefCell::new(Vec::new())),
         agent_container,
         console: console.clone(),
     };
@@ -391,6 +416,7 @@ fn build_main_window(app: &adw::Application, config_path: PathBuf) {
             while let Some(child) = handles.sidebar_list.first_child() {
                 handles.sidebar_list.remove(&child);
             }
+            handles.sidebar_project_ids.borrow_mut().clear();
 
             let mut row_to_select: Option<gtk::ListBoxRow> = None;
             {
@@ -409,6 +435,10 @@ fn build_main_window(app: &adw::Application, config_path: PathBuf) {
                     if selected_id.as_deref() == Some(project.id.as_str()) {
                         row_to_select = Some(row.clone());
                     }
+                    handles
+                        .sidebar_project_ids
+                        .borrow_mut()
+                        .push(project.id.clone());
                     handles.sidebar_list.append(&row);
                 }
             }
@@ -487,18 +517,42 @@ fn build_main_window(app: &adw::Application, config_path: PathBuf) {
                     }
                 })
             };
+            let on_select_and_refresh: Rc<dyn Fn(String)> = {
+                let st = state.clone();
+                let trigger = trigger_runtime_refresh.clone();
+                Rc::new(move |service_id: String| {
+                    st.borrow_mut().selected_service_id = Some(service_id);
+                    trigger();
+                })
+            };
 
-            let (selected_project, selected_sid) = {
+            let (selected_project, selected_sid, config_load_error) = {
                 let st = state.borrow();
                 (
                     st.selected_project().cloned(),
                     st.selected_service_id.clone(),
+                    st.config_load_error.clone(),
                 )
             };
+
+            let config_writable = config_load_error.is_none();
+            handles.add_project_btn.set_sensitive(config_writable);
+            handles.empty_create_btn.set_sensitive(config_writable);
+            handles.edit_btn.set_sensitive(config_writable);
+            handles.delete_btn.set_sensitive(config_writable);
+            if let Some(err) = config_load_error.as_deref() {
+                handles.config_error_banner.set_title(&format!(
+                    "Error en projects.toml (edición deshabilitada para evitar sobrescritura): {err}"
+                ));
+                handles.config_error_banner.set_revealed(true);
+            } else {
+                handles.config_error_banner.set_revealed(false);
+            }
 
             while let Some(child) = handles.services_box.first_child() {
                 handles.services_box.remove(&child);
             }
+            handles.service_console_buttons.borrow_mut().clear();
 
             if let Some(project) = selected_project.as_ref() {
                 handles.main_stack.set_visible_child_name("project");
@@ -530,16 +584,24 @@ fn build_main_window(app: &adw::Application, config_path: PathBuf) {
                     ))
                     .build();
 
+                let row_callbacks = ServiceRowCallbacks {
+                    on_select_service: on_select_service.clone(),
+                    on_select_and_refresh: on_select_and_refresh.clone(),
+                    on_refresh: trigger_runtime_refresh.clone(),
+                    on_notify: show_toast.clone(),
+                };
                 for service in &project.services {
-                    let row = build_service_row(
+                    let (row, console_btn) = build_service_row(
                         &project.id,
                         service,
                         selected_sid.as_deref(),
                         manager.clone(),
-                        on_select_service.clone(),
-                        trigger_runtime_refresh.clone(),
-                        show_toast.clone(),
+                        row_callbacks.clone(),
                     );
+                    handles
+                        .service_console_buttons
+                        .borrow_mut()
+                        .push((service.id.clone(), console_btn));
                     group.add(&row);
                 }
                 handles.services_box.append(&group);
@@ -554,6 +616,34 @@ fn build_main_window(app: &adw::Application, config_path: PathBuf) {
                 handles.delete_btn.set_visible(false);
             }
 
+            handles.console.refresh_tabs_and_controls(
+                selected_project.as_ref(),
+                selected_sid.as_deref(),
+                &manager.borrow(),
+            );
+        })
+    };
+
+    // 3b. Cambio rápido de pestaña de consola sin reconstruir las tarjetas de servicios.
+    let refresh_console_selection: Rc<dyn Fn()> = {
+        let state = state.clone();
+        let manager = manager.clone();
+        let handles = handles.clone();
+        Rc::new(move || {
+            let (selected_project, selected_sid) = {
+                let st = state.borrow();
+                (
+                    st.selected_project().cloned(),
+                    st.selected_service_id.clone(),
+                )
+            };
+            for (sid, btn) in handles.service_console_buttons.borrow().iter() {
+                if selected_sid.as_deref() == Some(sid.as_str()) {
+                    btn.remove_css_class("flat");
+                } else {
+                    btn.add_css_class("flat");
+                }
+            }
             handles.console.refresh_tabs_and_controls(
                 selected_project.as_ref(),
                 selected_sid.as_deref(),
@@ -582,7 +672,7 @@ fn build_main_window(app: &adw::Application, config_path: PathBuf) {
         })
     };
 
-    *services_refresh_slot.borrow_mut() = Some(refresh_services_and_console.clone());
+    *console_select_slot.borrow_mut() = Some(refresh_console_selection);
     *runtime_refresh_slot.borrow_mut() = Some(refresh_runtime.clone());
 
     // Cargar sesiones de agente bajo demanda al cambiar a la pestaña "Agente IA" (sin tocar servicios).
@@ -607,60 +697,83 @@ fn build_main_window(app: &adw::Application, config_path: PathBuf) {
         let toast = show_toast.clone();
 
         Rc::new(move |mode: EditorMode, project: ProjectConfig| {
-            let msg = {
-                let mut s = st.borrow_mut();
+            let (config_path, next_config, next_selection, msg) = {
+                let s = st.borrow();
+                if s.config_load_error.is_some() {
+                    toast("Corrige y recarga projects.toml antes de guardar cambios.");
+                    return;
+                }
+
+                let mut candidate = s.config.clone();
                 match mode {
                     EditorMode::New => {
-                        s.config.projects.push(project);
-                        s.config.normalize_ids();
-                        if let Some((pid, sid)) = s.config.projects.last().map(|created| {
+                        candidate.projects.push(project);
+                        candidate.normalize_ids();
+                        let selection = candidate.projects.last().map(|created| {
                             (
-                                created.id.clone(),
+                                Some(created.id.clone()),
                                 created.services.first().map(|svc| svc.id.clone()),
                             )
-                        }) {
-                            s.selected_project_id = Some(pid);
-                            s.selected_service_id = sid;
-                        }
-                        "Proyecto creado y guardado."
+                        });
+                        (
+                            s.config_path.clone(),
+                            candidate,
+                            selection,
+                            "Proyecto creado y guardado.",
+                        )
                     }
                     EditorMode::Edit(target_project_id) => {
-                        if let Some(idx) = s
-                            .config
+                        let selection = if let Some(idx) = candidate
                             .projects
                             .iter()
                             .position(|p| p.id == target_project_id)
                         {
-                            s.config.projects[idx] = project;
-                            s.config.normalize_ids();
-                            mgr.borrow_mut().prune_missing(&s.config);
-                            s.selected_project_id = Some(s.config.projects[idx].id.clone());
-                            let sid_ok = s.selected_service_id.as_deref().is_some_and(|id| {
-                                s.config.projects[idx]
+                            candidate.projects[idx] = project;
+                            candidate.normalize_ids();
+                            let pid = Some(candidate.projects[idx].id.clone());
+                            let sid = if s.selected_service_id.as_deref().is_some_and(|id| {
+                                candidate.projects[idx]
                                     .services
                                     .iter()
                                     .any(|svc| svc.id == id)
-                            });
-                            if !sid_ok {
-                                s.selected_service_id = s.config.projects[idx]
+                            }) {
+                                s.selected_service_id.clone()
+                            } else {
+                                candidate.projects[idx]
                                     .services
                                     .first()
-                                    .map(|svc| svc.id.clone());
-                            }
-                        }
-                        "Cambios guardados en projects.toml."
+                                    .map(|svc| svc.id.clone())
+                            };
+                            Some((pid, sid))
+                        } else {
+                            toast("El proyecto ya no existe en projects.toml.");
+                            return;
+                        };
+                        (
+                            s.config_path.clone(),
+                            candidate,
+                            selection,
+                            "Cambios guardados en projects.toml.",
+                        )
                     }
                 }
             };
 
-            let save_res = {
-                let s = st.borrow();
-                config::save(&s.config_path, &s.config)
-            };
-            match save_res {
-                Ok(()) => toast(msg),
-                Err(err) => toast(&err.to_string()),
+            if let Err(err) = config::save(&config_path, &next_config) {
+                toast(&err.to_string());
+                return;
             }
+
+            {
+                let mut s = st.borrow_mut();
+                s.config = next_config;
+                mgr.borrow_mut().prune_missing(&s.config);
+                if let Some((pid, sid)) = next_selection {
+                    s.selected_project_id = pid;
+                    s.selected_service_id = sid;
+                }
+            }
+            toast(msg);
             agent_ctrl.borrow_mut().invalidate();
             refresh();
         })
@@ -668,9 +781,15 @@ fn build_main_window(app: &adw::Application, config_path: PathBuf) {
 
     // Botón + Nuevo proyecto (HeaderBar + StatusPage vacío).
     let open_new_project = {
+        let st = state.clone();
         let win = window.clone();
         let save_cb = on_editor_save.clone();
+        let toast = show_toast.clone();
         Rc::new(move || {
+            if st.borrow().config_load_error.is_some() {
+                toast("Corrige y recarga projects.toml antes de crear un proyecto.");
+                return;
+            }
             present_project_editor(
                 &win,
                 EditorMode::New,
@@ -747,19 +866,21 @@ fn build_main_window(app: &adw::Application, config_path: PathBuf) {
             let toast_cb = toast.clone();
             alert.choose(&win, None::<&gio::Cancellable>, move |response| {
                 if response == "delete" {
-                    let removed_name = {
-                        let mut s = st_cb.borrow_mut();
-                        if let Some(pos) = s
-                            .config
+                    let prepared = {
+                        let s = st_cb.borrow();
+                        if s.config_load_error.is_some() {
+                            toast_cb("Corrige y recarga projects.toml antes de eliminar.");
+                            return;
+                        }
+                        let mut candidate = s.config.clone();
+                        if let Some(pos) = candidate
                             .projects
                             .iter()
                             .position(|p| p.id == target_project_id)
                         {
-                            let proj = s.config.projects.remove(pos);
-                            mgr_cb.borrow_mut().remove_project_runtimes(&proj.id);
-                            let next_idx = pos.min(s.config.projects.len().saturating_sub(1));
-                            let (next_pid, next_sid) = s
-                                .config
+                            let proj = candidate.projects.remove(pos);
+                            let next_idx = pos.min(candidate.projects.len().saturating_sub(1));
+                            let (next_pid, next_sid) = candidate
                                 .projects
                                 .get(next_idx)
                                 .map(|p| {
@@ -769,22 +890,33 @@ fn build_main_window(app: &adw::Application, config_path: PathBuf) {
                                     )
                                 })
                                 .unwrap_or((None, None));
-                            s.selected_project_id = next_pid;
-                            s.selected_service_id = next_sid;
-                            Some(proj.name)
+                            Some((
+                                s.config_path.clone(),
+                                candidate,
+                                proj.id,
+                                proj.name,
+                                next_pid,
+                                next_sid,
+                            ))
                         } else {
                             None
                         }
                     };
-                    if let Some(name) = removed_name {
-                        let save_res = {
-                            let s = st_cb.borrow();
-                            config::save(&s.config_path, &s.config)
-                        };
-                        match save_res {
-                            Ok(()) => toast_cb(&format!("Proyecto '{name}' eliminado.")),
-                            Err(err) => toast_cb(&err.to_string()),
+                    if let Some((path, next_config, removed_id, name, next_pid, next_sid)) =
+                        prepared
+                    {
+                        if let Err(err) = config::save(&path, &next_config) {
+                            toast_cb(&err.to_string());
+                            return;
                         }
+                        {
+                            let mut s = st_cb.borrow_mut();
+                            s.config = next_config;
+                            s.selected_project_id = next_pid;
+                            s.selected_service_id = next_sid;
+                        }
+                        mgr_cb.borrow_mut().remove_project_runtimes(&removed_id);
+                        toast_cb(&format!("Proyecto '{name}' eliminado."));
                         agent_cb.borrow_mut().invalidate();
                         refresh_cb();
                     }
@@ -828,6 +960,7 @@ fn build_main_window(app: &adw::Application, config_path: PathBuf) {
     // Selección en el sidebar nativo.
     {
         let st = state.clone();
+        let sidebar_ids = handles.sidebar_project_ids.clone();
         let refresh = refresh_ui.clone();
         sidebar_list.connect_row_selected(move |_, row| {
             if st.borrow().suppress_sidebar_signal {
@@ -836,11 +969,15 @@ fn build_main_window(app: &adw::Application, config_path: PathBuf) {
             let Some(row) = row else {
                 return;
             };
-            let proj_id = row.widget_name().to_string();
-            if !proj_id.is_empty() {
+            let proj_id = usize::try_from(row.index())
+                .ok()
+                .and_then(|idx| sidebar_ids.borrow().get(idx).cloned());
+            if let Some(proj_id) = proj_id {
                 let changed = {
                     let mut s = st.borrow_mut();
-                    if let Some(proj) = s.config.projects.iter().find(|p| p.id == proj_id) {
+                    if s.selected_project_id.as_deref() == Some(proj_id.as_str()) {
+                        false
+                    } else if let Some(proj) = s.config.projects.iter().find(|p| p.id == proj_id) {
                         let first_sid = proj.services.first().map(|svc| svc.id.clone());
                         s.selected_project_id = Some(proj_id);
                         s.selected_service_id = first_sid;
@@ -873,7 +1010,7 @@ fn build_main_window(app: &adw::Application, config_path: PathBuf) {
         let toast = show_toast.clone();
         open_action.connect_activate(move |_, _| {
             let path = st.borrow().config_path.clone();
-            if let Err(err) = open::that(&path) {
+            if let Err(err) = open::that_detached(&path) {
                 toast(&format!("No se pudo abrir projects.toml: {err}"));
             }
         });
@@ -892,6 +1029,7 @@ fn build_main_window(app: &adw::Application, config_path: PathBuf) {
                     {
                         let mut s = st.borrow_mut();
                         s.config = cfg;
+                        s.config_load_error = None;
                         mgr.borrow_mut().prune_missing(&s.config);
                         let active_project_id = s.selected_project().map(|p| p.id.clone());
                         s.selected_project_id = active_project_id;
@@ -911,7 +1049,12 @@ fn build_main_window(app: &adw::Application, config_path: PathBuf) {
                     toast("Configuración recargada.");
                     refresh();
                 }
-                Err(err) => toast(&err.to_string()),
+                Err(err) => {
+                    let msg = err.to_string();
+                    st.borrow_mut().config_load_error = Some(msg.clone());
+                    toast(&msg);
+                    refresh();
+                }
             }
         });
         window.add_action(&reload_action);
@@ -926,25 +1069,56 @@ fn build_main_window(app: &adw::Application, config_path: PathBuf) {
             refresh();
         });
         window.add_action(&stop_everything_action);
+
+        // Atajos de teclado estándar de GNOME.
+        let new_project_action = gio::SimpleAction::new("new-project", None);
+        {
+            let open_new = open_new_project.clone();
+            new_project_action.connect_activate(move |_, _| open_new());
+        }
+        window.add_action(&new_project_action);
+
+        let focus_search_action = gio::SimpleAction::new("focus-search", None);
+        {
+            let entry = search_entry.clone();
+            focus_search_action.connect_activate(move |_, _| {
+                entry.grab_focus();
+            });
+        }
+        window.add_action(&focus_search_action);
+
+        let quit_action = gio::SimpleAction::new("quit-app", None);
+        {
+            let win = window.clone();
+            quit_action.connect_activate(move |_, _| {
+                win.close();
+            });
+        }
+        window.add_action(&quit_action);
+
+        app.set_accels_for_action("win.new-project", &["<Control>n"]);
+        app.set_accels_for_action("win.focus-search", &["<Control>f"]);
+        app.set_accels_for_action("win.reload-config", &["<Control>r"]);
+        app.set_accels_for_action("win.quit-app", &["<Control>q"]);
     }
 
     // Detener limpiamente todos los procesos PTY al cerrar la ventana y liberar ciclos.
     let window_closed = Rc::new(Cell::new(false));
     {
         let mgr = manager.clone();
-        let services_slot = services_refresh_slot.clone();
+        let console_slot = console_select_slot.clone();
         let runtime_slot = runtime_refresh_slot.clone();
         let agent_slot = agent_refresh_slot.clone();
         let closed = window_closed.clone();
         let app_ref = app.clone();
         window.connect_close_request(move |_| {
             closed.set(true);
-            *services_slot.borrow_mut() = None;
+            *console_slot.borrow_mut() = None;
             *runtime_slot.borrow_mut() = None;
             *agent_slot.borrow_mut() = None;
             app_ref.remove_action("poll-events");
             mgr.borrow_mut().stop_all_blocking();
-            terminal_launcher::reap_spawned_terminals();
+            let _ = terminal_launcher::reap_spawned_terminals();
             glib::Propagation::Proceed
         });
     }
@@ -970,6 +1144,7 @@ fn build_main_window(app: &adw::Application, config_path: PathBuf) {
             }
             let (status_changed, logs_changed, has_more) = mgr.borrow_mut().poll_events_detailed();
             let agent_changed = agent_ctrl.borrow_mut().poll();
+            let _ = terminal_launcher::reap_spawned_terminals();
 
             if status_changed {
                 refresh_sb();

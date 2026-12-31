@@ -1,10 +1,8 @@
-use std::env;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::agents::{
-    AGENT_LIST_TIMEOUT, AgentAction, AgentError, AgentSession, CliAgent, run_command_with_timeout,
+    AgentAction, AgentError, AgentSession, CliAgent, resolve_agent_binary, run_agent_list_command,
 };
-use crate::terminal_launcher;
 
 const AGY_BIN: &str = "agy";
 
@@ -19,25 +17,11 @@ impl AgyAgent {
 
     /// Resuelve el ejecutable `agy` revisando `PATH` y ubicaciones comunes de instalación.
     fn resolve_binary() -> Option<String> {
-        if terminal_launcher::find_in_path(AGY_BIN).is_some() {
-            return Some(AGY_BIN.to_string());
-        }
-
-        let mut candidates = Vec::new();
-        if let Ok(home) = env::var("HOME") {
-            candidates.push(PathBuf::from(&home).join(".local/bin/agy"));
-            candidates.push(PathBuf::from(&home).join(".antigravity/bin/agy"));
-        }
-        candidates.push(PathBuf::from("/usr/local/bin/agy"));
-
-        for path in candidates {
-            let path_str = path.to_string_lossy().into_owned();
-            if terminal_launcher::find_in_path(&path_str).is_some() {
-                return Some(path_str);
-            }
-        }
-
-        None
+        resolve_agent_binary(
+            AGY_BIN,
+            &[".local/bin/agy", ".antigravity/bin/agy"],
+            &["/usr/local/bin/agy"],
+        )
     }
 }
 
@@ -63,19 +47,10 @@ impl CliAgent for AgyAgent {
     }
 
     fn list_sessions(&self, cwd: &Path, limit: usize) -> Result<Vec<AgentSession>, AgentError> {
-        if !cwd.is_dir() {
-            return Err(AgentError::InvalidDirectory(cwd.display().to_string()));
-        }
-
-        let binary = Self::resolve_binary().ok_or_else(|| AgentError::NotInstalled {
-            agent_name: self.display_name().to_string(),
-            binary: AGY_BIN.to_string(),
-        })?;
-
         let limit_str = limit.max(1).to_string();
         let cmd_label = self.list_command_label(limit);
-        let output = run_command_with_timeout(
-            &binary,
+        let stdout = run_agent_list_command(
+            Self::resolve_binary(),
             &[
                 "conversations",
                 "list",
@@ -85,24 +60,10 @@ impl CliAgent for AgyAgent {
                 "age",
             ],
             cwd,
-            AGENT_LIST_TIMEOUT,
             self.display_name(),
             AGY_BIN,
             &cmd_label,
         )?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            let detail = if stderr.is_empty() { stdout } else { stderr };
-            return Err(AgentError::CommandFailed {
-                command: cmd_label,
-                code: output.status.code(),
-                stderr: detail,
-            });
-        }
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
         Ok(parse_agy_conversations_output(&stdout))
     }
 
@@ -126,17 +87,21 @@ impl CliAgent for AgyAgent {
 /// b3a82549-53f7-4116-9b61-5c18561af747  1.4 MB  2026-12-22 12:02  idle    Diagnóstico de Fuga
 /// ```
 pub fn parse_agy_conversations_output(raw: &str) -> Vec<AgentSession> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.contains("No saved conversations") {
+    if raw.trim().is_empty() {
         return Vec::new();
     }
 
     let mut lines = raw.lines();
+    let mut found_header = false;
     for line in lines.by_ref() {
         let t = line.trim_start();
         if t.starts_with("ID") && t.contains("MODIFIED") && t.contains("TITLE") {
+            found_header = true;
             break;
         }
+    }
+    if !found_header {
+        return Vec::new();
     }
 
     let mut parsed_rows: Vec<(bool, AgentSession)> = Vec::new();
@@ -149,8 +114,13 @@ pub fn parse_agy_conversations_output(raw: &str) -> Vec<AgentSession> {
         let Some(id) = trimmed_line.split_whitespace().next() else {
             continue;
         };
+        if !is_valid_conversation_id(id) {
+            continue;
+        }
 
-        let (has_date, date_label, title) = parse_row_by_tokens(trimmed_line);
+        let Some((has_date, date_label, title)) = parse_row_by_tokens(trimmed_line) else {
+            continue;
+        };
         parsed_rows.push((
             has_date,
             AgentSession {
@@ -171,7 +141,31 @@ pub fn parse_agy_conversations_output(raw: &str) -> Vec<AgentSession> {
     parsed_rows.into_iter().map(|(_, s)| s).collect()
 }
 
-fn parse_row_by_tokens(line: &str) -> (bool, String, String) {
+fn is_valid_conversation_id(token: &str) -> bool {
+    !token.is_empty() && !token.starts_with('-') && token.chars().any(|c| c.is_ascii_alphanumeric())
+}
+
+fn is_size_unit(token: &str) -> bool {
+    matches!(
+        token,
+        "B" | "KB" | "MB" | "GB" | "TB" | "KiB" | "MiB" | "GiB"
+    )
+}
+
+fn looks_like_size_columns(tokens: &[(&str, usize, usize)]) -> bool {
+    let Some((t1, _, _)) = tokens.get(1) else {
+        return false;
+    };
+    if !t1.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        return false;
+    }
+    if tokens.get(2).is_some_and(|(t2, _, _)| is_size_unit(t2)) {
+        return true;
+    }
+    t1.ends_with('B')
+}
+
+fn parse_row_by_tokens(line: &str) -> Option<(bool, String, String)> {
     // Recopilamos cada token junto con su posición de byte en `line` para preservar espacios del título.
     let mut tokens: Vec<(&str, usize, usize)> = Vec::new();
     let mut in_token = false;
@@ -206,11 +200,30 @@ fn parse_row_by_tokens(line: &str) -> (bool, String, String) {
             } else {
                 raw_title.to_string()
             };
-            return (true, date, title);
+            return Some((true, date, title));
         }
     }
 
-    (false, "Sin fecha".into(), "Sin título".into())
+    // Si la fecha es desconocida (ej. "unknown"), solo aceptamos filas que mantengan
+    // la estructura de columnas de tabla (`ID  SIZE  MODIFIED  STATUS  TITLE...`) para evitar pies o separadores.
+    if tokens.len() >= 4 && looks_like_size_columns(&tokens) {
+        let has_separate_unit = tokens.get(2).is_some_and(|(t2, _, _)| is_size_unit(t2));
+        // Columnas: [0]=ID, [1..2]=SIZE, [+0]=MODIFIED (1 token), [+1]=STATUS, [+2..]=TITLE
+        let title_token_idx = if has_separate_unit { 5 } else { 4 };
+        let raw_title = if let Some(&(_, title_start, _)) = tokens.get(title_token_idx) {
+            line[title_start..].trim()
+        } else {
+            ""
+        };
+        let title = if raw_title.is_empty() || raw_title == "-" {
+            "Sin título".to_string()
+        } else {
+            raw_title.to_string()
+        };
+        return Some((false, "Sin fecha".into(), title));
+    }
+
+    None
 }
 
 fn is_iso_date(token: &str) -> bool {
@@ -278,12 +291,43 @@ conv-older                            800 B   2026-12-20 09:00  idle    -
 
         assert_eq!(sessions[2].id, "conv-no-date");
         assert_eq!(sessions[2].date_label, "Sin fecha");
+        assert_eq!(sessions[2].title, "Sin fecha válida");
     }
 
     #[test]
     fn handles_empty_agy_conversations_output() {
         assert!(parse_agy_conversations_output("No saved conversations found.\n").is_empty());
         assert!(parse_agy_conversations_output("   ").is_empty());
+    }
+
+    #[test]
+    fn keeps_rows_when_title_mentions_no_saved_conversations() {
+        let sample = "\
+Saved conversations: 1 (total 1.0 MB)
+
+ID                                    SIZE    MODIFIED          STATUS  TITLE
+conv-1                                1.0 MB  2026-12-30 16:00  idle    Fix No saved conversations edge case
+";
+        let sessions = parse_agy_conversations_output(sample);
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, "conv-1");
+        assert_eq!(sessions[0].title, "Fix No saved conversations edge case");
+    }
+
+    #[test]
+    fn ignores_separator_and_footer_lines_after_agy_table() {
+        let sample = "\
+Saved conversations: 1 (total 1.0 MB)
+
+ID                                    SIZE    MODIFIED          STATUS  TITLE
+------------------------------------  ------  ----------------  ------  -----
+conv-valid                            1.0 MB  2026-12-30 16:00  idle    Sesión real
+Showing 1 of 42 conversations
+";
+        let sessions = parse_agy_conversations_output(sample);
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, "conv-valid");
+        assert_eq!(sessions[0].title, "Sesión real");
     }
 
     #[test]

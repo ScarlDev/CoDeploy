@@ -19,6 +19,7 @@ const EVENT_CHANNEL_CAPACITY: usize = 256;
 const MAX_EVENTS_PER_TICK: usize = 128;
 const DEFAULT_PTY_ROWS: u16 = 32;
 const DEFAULT_PTY_COLS: u16 = 120;
+const WAIT_FOR_PORT_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Identificador único de un servicio dentro de un proyecto.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -85,6 +86,7 @@ struct ActiveHandle {
     master: Arc<Mutex<Box<dyn MasterPty + Send>>>,
     killer: Box<dyn ChildKiller + Send + Sync>,
     exited: Arc<AtomicBool>,
+    stopped: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for ActiveHandle {
@@ -162,7 +164,7 @@ impl ServiceRuntime {
                         self.pending_truncated = false;
                     }
                 }
-                '\n' => self.commit_pending_line(),
+                '\n' | '\u{2028}' | '\u{2029}' => self.commit_pending_line(),
                 _ => {
                     if !self.pending_truncated {
                         if self.pending_line.len() + ch.len_utf8() <= MAX_LINE_BYTES {
@@ -238,6 +240,15 @@ pub struct ProcessManager {
     next_run_id: u64,
     wakeup: Option<WakeupCallback>,
     in_flight_terminations: Vec<Arc<AtomicBool>>,
+    in_flight_spawns: Vec<Arc<AtomicBool>>,
+}
+
+struct FlagOnDrop(Arc<AtomicBool>);
+
+impl Drop for FlagOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
 }
 
 impl Default for ProcessManager {
@@ -256,6 +267,7 @@ impl ProcessManager {
             next_run_id: 1,
             wakeup: None,
             in_flight_terminations: Vec::new(),
+            in_flight_spawns: Vec::new(),
         }
     }
 
@@ -372,6 +384,25 @@ impl ProcessManager {
         wait_for_port: Option<u16>,
         previous_handle: Option<ActiveHandle>,
     ) {
+        self.start_service_scheduled_with_timeout(
+            project_id,
+            service,
+            delay_ms,
+            wait_for_port,
+            WAIT_FOR_PORT_TIMEOUT,
+            previous_handle,
+        );
+    }
+
+    fn start_service_scheduled_with_timeout(
+        &mut self,
+        project_id: &str,
+        service: &ServiceConfig,
+        delay_ms: u64,
+        wait_for_port: Option<u16>,
+        wait_timeout: Duration,
+        previous_handle: Option<ActiveHandle>,
+    ) {
         let key = ServiceKey::new(project_id, &service.id);
         if self.status(&key).is_active() {
             if let Some(handle) = previous_handle {
@@ -415,8 +446,10 @@ impl ProcessManager {
         let term_done = previous_handle
             .as_ref()
             .map(|_| self.track_termination_flag());
+        let spawn_settled = self.track_spawn_flag();
 
         thread::spawn(move || {
+            let spawn_guard = FlagOnDrop(spawn_settled);
             if let Some(old_handle) = previous_handle {
                 terminate_handles_blocking(vec![old_handle], None);
                 if let Some(done) = term_done {
@@ -447,7 +480,23 @@ impl ProcessManager {
                     if cancel_flag.load(Ordering::Relaxed) {
                         return;
                     }
-                    if !warned_slow && wait_started.elapsed() >= Duration::from_secs(30) {
+                    let elapsed = wait_started.elapsed();
+                    if elapsed >= wait_timeout {
+                        send_event(
+                            &tx,
+                            &wakeup,
+                            ProcessEvent::Failed {
+                                key,
+                                run_id,
+                                error: format!(
+                                    "Tiempo de espera agotado ({} s) esperando el puerto local {port}.",
+                                    wait_timeout.as_secs().max(1)
+                                ),
+                            },
+                        );
+                        return;
+                    }
+                    if !warned_slow && elapsed >= Duration::from_secs(30) {
                         warned_slow = true;
                         send_event(
                             &tx,
@@ -486,8 +535,24 @@ impl ProcessManager {
                 return;
             }
 
-            spawn_in_pty(key, run_id, &service_clone, cancel_flag, tx, wakeup);
+            spawn_in_pty(
+                key,
+                run_id,
+                &service_clone,
+                cancel_flag,
+                spawn_guard,
+                tx,
+                wakeup,
+            );
         });
+    }
+
+    fn track_spawn_flag(&mut self) -> Arc<AtomicBool> {
+        self.in_flight_spawns
+            .retain(|flag| !flag.load(Ordering::Acquire));
+        let settled = Arc::new(AtomicBool::new(false));
+        self.in_flight_spawns.push(Arc::clone(&settled));
+        settled
     }
 
     fn track_termination_flag(&mut self) -> Arc<AtomicBool> {
@@ -523,6 +588,9 @@ impl ProcessManager {
 
         let had_active = runtime.status.is_active();
         let handle = runtime.handle.take();
+        if let Some(h) = &handle {
+            h.stopped.store(true, Ordering::Release);
+        }
 
         if had_active {
             runtime.status = ServiceStatus::Stopped;
@@ -560,12 +628,17 @@ impl ProcessManager {
         }
         terminate_handles_blocking(handles, Some(&self.event_rx));
 
-        // Esperar también a que finalice cualquier terminación previa en curso
-        // (ej. durante `restart_service` o `stop_service`), drenando el canal para evitar bloqueos.
+        // Esperar también a que finalice cualquier terminación o arranque previo en curso
+        // (ej. durante `restart_service`, `stop_service` o un `spawn_in_pty` recién lanzado),
+        // drenando el canal para capturar y terminar cualquier proceso recién nacido.
         self.in_flight_terminations
             .retain(|flag| !flag.load(Ordering::Acquire));
-        if !self.in_flight_terminations.is_empty() {
-            let deadline = Instant::now() + Duration::from_millis(750);
+        self.in_flight_spawns
+            .retain(|flag| !flag.load(Ordering::Acquire));
+        if !self.in_flight_terminations.is_empty() || !self.in_flight_spawns.is_empty() {
+            // `terminate_handles_blocking` puede tardar hasta 600 ms (SIGTERM) + 200 ms (SIGKILL),
+            // así que damos margen suficiente para que termine limpiamente antes de salir.
+            let deadline = Instant::now() + Duration::from_millis(1200);
             while Instant::now() < deadline {
                 let mut late_handles = Vec::new();
                 while let Ok(event) = self.event_rx.try_recv() {
@@ -576,16 +649,31 @@ impl ProcessManager {
                 if !late_handles.is_empty() {
                     terminate_handles_blocking(late_handles, Some(&self.event_rx));
                 }
-                if self
+                let terminations_done = self
                     .in_flight_terminations
                     .iter()
-                    .all(|flag| flag.load(Ordering::Acquire))
-                {
+                    .all(|flag| flag.load(Ordering::Acquire));
+                let spawns_done = self
+                    .in_flight_spawns
+                    .iter()
+                    .all(|flag| flag.load(Ordering::Acquire));
+                if terminations_done && spawns_done {
+                    // Drenado final por si el último `Spawned` llegó justo antes de marcar `settled`.
+                    let mut final_handles = Vec::new();
+                    while let Ok(event) = self.event_rx.try_recv() {
+                        if let ProcessEvent::Spawned { handle, .. } = event {
+                            final_handles.push(handle);
+                        }
+                    }
+                    if !final_handles.is_empty() {
+                        terminate_handles_blocking(final_handles, Some(&self.event_rx));
+                    }
                     break;
                 }
                 thread::sleep(Duration::from_millis(20));
             }
             self.in_flight_terminations.clear();
+            self.in_flight_spawns.clear();
         }
     }
 
@@ -655,17 +743,19 @@ impl ProcessManager {
                     pid,
                     handle,
                 } => {
-                    status_changed = true;
                     if let Some(rt) = self.runtimes.get_mut(&key) {
                         if rt.run_id == run_id {
                             rt.status = ServiceStatus::Running { pid };
                             rt.handle = Some(handle);
                             rt.cancel_start = None;
+                            status_changed = true;
                         } else {
                             // El usuario detuvo el servicio justo cuando terminaba de nacer.
+                            handle.stopped.store(true, Ordering::Release);
                             stale_handles.push(handle);
                         }
                     } else {
+                        handle.stopped.store(true, Ordering::Release);
                         stale_handles.push(handle);
                     }
                 }
@@ -678,8 +768,6 @@ impl ProcessManager {
                     }
                 }
                 ProcessEvent::Exited { key, run_id, code } => {
-                    status_changed = true;
-                    logs_changed = true;
                     if let Some(rt) = self.runtimes.get_mut(&key)
                         && rt.run_id == run_id
                     {
@@ -689,11 +777,11 @@ impl ProcessManager {
                         rt.push_system_line(format!(
                             "[CoDeploy] Proceso finalizado (código de salida: {code})."
                         ));
+                        status_changed = true;
+                        logs_changed = true;
                     }
                 }
                 ProcessEvent::Failed { key, run_id, error } => {
-                    status_changed = true;
-                    logs_changed = true;
                     if let Some(rt) = self.runtimes.get_mut(&key)
                         && rt.run_id == run_id
                     {
@@ -701,6 +789,8 @@ impl ProcessManager {
                         rt.cancel_start = None;
                         rt.status = ServiceStatus::Failed(error.clone());
                         rt.push_system_line(format!("[CoDeploy ERROR] {error}"));
+                        status_changed = true;
+                        logs_changed = true;
                     }
                 }
             }
@@ -756,6 +846,7 @@ fn spawn_in_pty(
     run_id: u64,
     service: &ServiceConfig,
     cancel_flag: Arc<AtomicBool>,
+    spawn_guard: FlagOnDrop,
     tx: SyncSender<ProcessEvent>,
     wakeup: Option<WakeupCallback>,
 ) {
@@ -824,6 +915,7 @@ fn spawn_in_pty(
     let mut reader = match pair.master.try_clone_reader() {
         Ok(reader) => reader,
         Err(err) => {
+            kill_pid_group_force(pid);
             let _ = child.kill();
             let _ = child.wait();
             send_event(
@@ -842,6 +934,7 @@ fn spawn_in_pty(
     let writer = match pair.master.take_writer() {
         Ok(writer) => writer,
         Err(err) => {
+            kill_pid_group_force(pid);
             let _ = child.kill();
             let _ = child.wait();
             send_event(
@@ -859,12 +952,14 @@ fn spawn_in_pty(
 
     let killer = child.clone_killer();
     let exited = Arc::new(AtomicBool::new(false));
+    let stopped = Arc::new(AtomicBool::new(false));
     let handle = ActiveHandle {
         pid,
         writer: Arc::new(Mutex::new(writer)),
         master: Arc::new(Mutex::new(pair.master)),
         killer,
         exited: Arc::clone(&exited),
+        stopped: Arc::clone(&stopped),
     };
 
     if let Err(mpsc::SendError(ProcessEvent::Spawned { handle, .. })) =
@@ -880,6 +975,9 @@ fn spawn_in_pty(
         let _ = child.wait();
         return;
     }
+    // El evento `Spawned` ya está en el canal: liberamos `spawn_guard` para que `stop_all_blocking`
+    // pueda drenarlo y terminar el proceso si se está cerrando la aplicación.
+    drop(spawn_guard);
     if let Some(cb) = &wakeup {
         cb();
     }
@@ -891,6 +989,10 @@ fn spawn_in_pty(
         match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
+                // Si el servicio ya fue detenido, descartamos salida para no bloquearnos en `tx.send`.
+                if stopped.load(Ordering::Acquire) {
+                    continue;
+                }
                 let chunk = decode_utf8_chunk(&mut pending_utf8, &buf[..n]);
                 if !chunk.is_empty()
                     && !send_event(
@@ -910,32 +1012,49 @@ fn spawn_in_pty(
         }
     }
 
-    let trailing = flush_utf8_pending(&mut pending_utf8);
-    if !trailing.is_empty() {
-        send_event(
-            &tx,
-            &wakeup,
-            ProcessEvent::Output {
-                key: key.clone(),
-                run_id,
-                chunk: trailing,
-            },
-        );
+    if !stopped.load(Ordering::Acquire) {
+        let trailing = flush_utf8_pending(&mut pending_utf8);
+        if !trailing.is_empty() {
+            send_event(
+                &tx,
+                &wakeup,
+                ProcessEvent::Output {
+                    key: key.clone(),
+                    run_id,
+                    chunk: trailing,
+                },
+            );
+        }
     }
 
     // Esperamos el código de salida del proceso hijo sin bloquear ningún Mutex compartido.
-    let exit_code = child.wait().map(|status| status.exit_code()).unwrap_or(0);
+    let wait_res = child.wait();
     exited.store(true, Ordering::Release);
 
-    send_event(
-        &tx,
-        &wakeup,
-        ProcessEvent::Exited {
-            key,
-            run_id,
-            code: exit_code,
-        },
-    );
+    match wait_res {
+        Ok(status) => {
+            send_event(
+                &tx,
+                &wakeup,
+                ProcessEvent::Exited {
+                    key,
+                    run_id,
+                    code: status.exit_code(),
+                },
+            );
+        }
+        Err(err) => {
+            send_event(
+                &tx,
+                &wakeup,
+                ProcessEvent::Failed {
+                    key,
+                    run_id,
+                    error: format!("Error al esperar finalización del proceso: {err}"),
+                },
+            );
+        }
+    }
 }
 
 /// Decodifica bytes entrantes preservando secuencias UTF-8 incompletas al final del chunk.
@@ -1025,9 +1144,18 @@ fn build_shell_command(service: &ServiceConfig) -> CommandBuilder {
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
     for (k, v) in &service.env {
-        cmd.env(k, v);
+        if is_valid_env_key(k) {
+            cmd.env(k, v);
+        }
     }
     cmd
+}
+
+fn is_valid_env_key(key: &str) -> bool {
+    !key.is_empty()
+        && !key
+            .chars()
+            .any(|c| c.is_whitespace() || c == '=' || c == '\0')
 }
 
 fn kill_pid_group_force(pid: Option<u32>) {
@@ -1062,8 +1190,10 @@ fn terminate_handles_blocking(
         use nix::sys::signal::{Signal, killpg};
         use nix::unistd::Pid;
 
-        // 1. Enviamos SIGTERM a todos los grupos de procesos válidos en paralelo.
+        // 1. Marcamos todos los handles como detenidos (para desbloquear lectores)
+        //    y enviamos SIGTERM a todos los grupos de procesos válidos en paralelo.
         for handle in &handles {
+            handle.stopped.store(true, Ordering::Release);
             if let Some(pid) = handle.pid
                 && pid > 0
                 && pid <= i32::MAX as u32
@@ -1079,6 +1209,7 @@ fn terminate_handles_blocking(
             if let Some(rx) = drain_rx {
                 while let Ok(event) = rx.try_recv() {
                     if let ProcessEvent::Spawned { handle, .. } = event {
+                        handle.stopped.store(true, Ordering::Release);
                         if let Some(pid) = handle.pid
                             && pid > 0
                             && pid <= i32::MAX as u32
@@ -1096,10 +1227,34 @@ fn terminate_handles_blocking(
         }
 
         // 3. Forzamos SIGKILL en cualquier grupo que siga vivo.
+        let mut sent_sigkill = false;
         for handle in &mut handles {
             if !handle.exited.load(Ordering::Acquire) {
                 kill_pid_group_force(handle.pid);
                 let _ = handle.killer.kill();
+                sent_sigkill = true;
+            }
+        }
+
+        // 4. Esperamos brevemente a que el kernel recolecte los procesos tras SIGKILL
+        //    para evitar carreras de puerto ocupado (`EADDRINUSE`) en reinicios inmediatos.
+        if sent_sigkill {
+            let kill_deadline = Instant::now() + Duration::from_millis(200);
+            while Instant::now() < kill_deadline {
+                if let Some(rx) = drain_rx {
+                    while let Ok(event) = rx.try_recv() {
+                        if let ProcessEvent::Spawned { mut handle, .. } = event {
+                            handle.stopped.store(true, Ordering::Release);
+                            kill_pid_group_force(handle.pid);
+                            let _ = handle.killer.kill();
+                            handles.push(handle);
+                        }
+                    }
+                }
+                if handles.iter().all(|h| h.exited.load(Ordering::Acquire)) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(15));
             }
         }
     }
@@ -1538,5 +1693,154 @@ mod tests {
 
         let (fallback_sh, _) = resolve_posix_shell(Some("/usr/bin/nonexistent-fish-shell"));
         assert!(fallback_sh == "/bin/bash" || fallback_sh == "/bin/sh");
+    }
+
+    #[test]
+    fn stale_exited_and_failed_events_do_not_trigger_status_change() {
+        let mut manager = ProcessManager::new();
+        let key = ServiceKey::new("demo", "stale");
+        let rt = manager.runtimes.entry(key.clone()).or_default();
+        rt.run_id = 5;
+        rt.status = ServiceStatus::Running { pid: Some(1234) };
+
+        manager
+            .event_tx
+            .send(ProcessEvent::Exited {
+                key: key.clone(),
+                run_id: 4,
+                code: 1,
+            })
+            .unwrap();
+        manager
+            .event_tx
+            .send(ProcessEvent::Failed {
+                key: key.clone(),
+                run_id: 3,
+                error: "error obsoleto".into(),
+            })
+            .unwrap();
+
+        let (status_changed, logs_changed, has_more) = manager.poll_events_detailed();
+        assert!(!status_changed, "eventos obsoletos no deben marcar cambio");
+        assert!(!logs_changed);
+        assert!(!has_more);
+        assert_eq!(
+            manager.status(&key),
+            ServiceStatus::Running { pid: Some(1234) }
+        );
+    }
+
+    #[test]
+    fn wait_for_port_fails_cleanly_after_timeout() {
+        use std::net::TcpListener;
+
+        let probe = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let closed_port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let svc = make_service("timeout-svc", "echo NUNCA", 0);
+        let key = ServiceKey::new("demo", "timeout-svc");
+
+        let mut manager = ProcessManager::new();
+        manager.start_service_scheduled_with_timeout(
+            "demo",
+            &svc,
+            0,
+            Some(closed_port),
+            Duration::from_millis(250),
+            None,
+        );
+
+        let failed = poll_until(
+            &mut manager,
+            3000,
+            |m| matches!(m.status(&key), ServiceStatus::Failed(ref msg) if msg.contains("Tiempo de espera agotado")),
+        );
+        assert!(
+            failed,
+            "debería fallar al agotarse el tiempo de espera del puerto"
+        );
+    }
+
+    #[test]
+    fn injects_valid_env_vars_and_skips_malformed_keys() {
+        let mut manager = ProcessManager::new();
+        let mut svc = make_service("env-test", "echo ENV=$CODEPLOY_TEST_VAR", 0);
+        svc.env.insert("CODEPLOY_TEST_VAR".into(), "valor42".into());
+        svc.env.insert("BAD KEY".into(), "ignored".into());
+        svc.env.insert("BAD=KEY".into(), "ignored".into());
+        svc.env.insert(String::new(), "ignored".into());
+        let key = ServiceKey::new("demo", "env-test");
+
+        manager.start_service("demo", &svc);
+        let done = poll_until(&mut manager, 3000, |m| {
+            matches!(m.status(&key), ServiceStatus::Exited { code: 0 })
+        });
+        assert!(done);
+
+        let output: String = manager
+            .runtime(&key)
+            .unwrap()
+            .visible_lines()
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            output.contains("ENV=valor42"),
+            "salida inesperada: {output}"
+        );
+    }
+
+    #[test]
+    fn splits_unicode_line_and_paragraph_separators_into_lines() {
+        let mut rt = ServiceRuntime::default();
+        rt.push_output("uno\u{2028}dos\u{2029}tres");
+        let lines: Vec<&str> = rt.visible_lines().collect();
+        assert_eq!(lines, vec!["uno", "dos", "tres"]);
+        assert_eq!(rt.pending_line(), "tres");
+    }
+
+    #[test]
+    fn stop_all_blocking_waits_for_in_flight_spawn_and_cleans_up() {
+        let mut manager = ProcessManager::new();
+        let svc = make_service("fast-stop", "sleep 30", 0);
+        let key = ServiceKey::new("demo", "fast-stop");
+
+        manager.start_service("demo", &svc);
+        assert!(
+            !manager.in_flight_spawns.is_empty(),
+            "start_service debe registrar el arranque en vuelo"
+        );
+
+        // Detenemos inmediatamente antes de que llegue `ProcessEvent::Spawned`.
+        manager.stop_all_blocking();
+        assert_eq!(manager.status(&key), ServiceStatus::Stopped);
+        assert!(manager.in_flight_spawns.is_empty());
+    }
+
+    #[test]
+    fn send_ctrl_c_interrupts_running_process() {
+        let mut manager = ProcessManager::new();
+        let svc = make_service(
+            "ctrlc",
+            "trap 'echo SIGINT_OK; exit 0' INT; echo READY_INT; while :; do sleep 1; done",
+            0,
+        );
+        let key = ServiceKey::new("demo", "ctrlc");
+
+        manager.start_service("demo", &svc);
+        let ready = poll_until(&mut manager, 3000, |m| {
+            m.runtime(&key)
+                .map(|r| r.visible_lines().any(|l| l.contains("READY_INT")))
+                .unwrap_or(false)
+        });
+        assert!(ready);
+
+        // Pequeño margen para asegurar que el bucle/sleep ya esté activo bajo carga en paralelo.
+        thread::sleep(Duration::from_millis(80));
+        manager.send_ctrl_c(&key).expect("send Ctrl+C");
+        let done = poll_until(&mut manager, 3000, |m| {
+            matches!(m.status(&key), ServiceStatus::Exited { code: 0 })
+        });
+        assert!(done, "el proceso debió recibir SIGINT y salir");
     }
 }

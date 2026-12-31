@@ -700,6 +700,14 @@ fn parse_env_block(raw: &str, service_name: &str) -> Result<BTreeMap<String, Str
                 line_no + 1
             ));
         }
+        if key.chars().any(|c| c.is_whitespace() || c == '\0') {
+            return Err(format!(
+                "Nombre de variable inválido '{}' en '{}' (línea {}): no puede contener espacios ni caracteres nulos.",
+                key,
+                service_name,
+                line_no + 1
+            ));
+        }
         map.insert(key.to_string(), val.trim().to_string());
     }
     Ok(map)
@@ -767,6 +775,9 @@ mod tests {
 
         editor.services[0].wait_for_port_text = "5433".into();
         editor.services[0].env_text = "SIN_IGUAL".into();
+        assert!(editor.build_project().is_err());
+
+        editor.services[0].env_text = "BAD KEY=123".into();
         assert!(editor.build_project().is_err());
 
         editor.services[0].env_text.clear();

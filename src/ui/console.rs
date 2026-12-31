@@ -287,6 +287,9 @@ impl ConsolePanel {
         }
 
         let Some(project) = project else {
+            if self.active_key.borrow().is_some() {
+                self.input_entry.set_text("");
+            }
             *self.active_key.borrow_mut() = None;
             self.ctrl_c_btn.set_visible(false);
             self.input_entry.set_sensitive(false);
@@ -303,7 +306,11 @@ impl ConsolePanel {
         let active_key = resolved_service_id
             .as_ref()
             .map(|sid| ServiceKey::new(&project.id, sid));
+        let key_changed = *self.active_key.borrow() != active_key;
         *self.active_key.borrow_mut() = active_key.clone();
+        if key_changed {
+            self.input_entry.set_text("");
+        }
 
         for service in &project.services {
             let key = ServiceKey::new(&project.id, &service.id);
@@ -345,7 +352,7 @@ impl ConsolePanel {
             .unwrap_or(ServiceStatus::Stopped);
 
         let is_running = matches!(active_status, ServiceStatus::Running { .. });
-        self.ctrl_c_btn.set_visible(active_status.is_active());
+        self.ctrl_c_btn.set_visible(is_running);
         self.input_entry.set_sensitive(is_running);
         self.send_btn.set_sensitive(is_running);
         self.input_entry.set_placeholder_text(Some(if is_running {
@@ -595,16 +602,14 @@ fn build_ansi_tag_table() -> gtk::TextTagTable {
     table
 }
 
-fn insert_ansi_line(buffer: &gtk::TextBuffer, iter: &mut gtk::TextIter, line: &str) {
-    if line.starts_with("[CoDeploy ERROR]") {
-        buffer.insert_with_tags_by_name(iter, line, &["ansi_err"]);
-        return;
-    }
-    if line.starts_with("[CoDeploy]") {
-        buffer.insert_with_tags_by_name(iter, line, &["ansi_sys"]);
-        return;
-    }
+fn skip_unknown_escape(input: &str, esc_idx: usize) -> usize {
+    let next_idx = esc_idx + 1;
+    let next_len = input[next_idx..].chars().next().map_or(0, char::len_utf8);
+    next_idx + next_len
+}
 
+fn parse_ansi_segments(line: &str) -> Vec<(&'static str, String)> {
+    let mut out = Vec::new();
     let mut current_tag = "ansi_default";
     let mut segment = String::new();
     let bytes = line.as_bytes();
@@ -613,8 +618,7 @@ fn insert_ansi_line(buffer: &gtk::TextBuffer, iter: &mut gtk::TextIter, line: &s
     while i < bytes.len() {
         if bytes[i] == 0x1b && i + 1 < bytes.len() {
             if !segment.is_empty() {
-                buffer.insert_with_tags_by_name(iter, &segment, &[current_tag]);
-                segment.clear();
+                out.push((current_tag, std::mem::take(&mut segment)));
             }
 
             match bytes[i + 1] {
@@ -652,7 +656,7 @@ fn insert_ansi_line(buffer: &gtk::TextBuffer, iter: &mut gtk::TextIter, line: &s
                     continue;
                 }
                 _ => {
-                    i += 2;
+                    i = skip_unknown_escape(line, i);
                     continue;
                 }
             }
@@ -667,7 +671,23 @@ fn insert_ansi_line(buffer: &gtk::TextBuffer, iter: &mut gtk::TextIter, line: &s
     }
 
     if !segment.is_empty() {
-        buffer.insert_with_tags_by_name(iter, &segment, &[current_tag]);
+        out.push((current_tag, segment));
+    }
+    out
+}
+
+fn insert_ansi_line(buffer: &gtk::TextBuffer, iter: &mut gtk::TextIter, line: &str) {
+    if line.starts_with("[CoDeploy ERROR]") {
+        buffer.insert_with_tags_by_name(iter, line, &["ansi_err"]);
+        return;
+    }
+    if line.starts_with("[CoDeploy]") {
+        buffer.insert_with_tags_by_name(iter, line, &["ansi_sys"]);
+        return;
+    }
+
+    for (tag, segment) in parse_ansi_segments(line) {
+        buffer.insert_with_tags_by_name(iter, &segment, &[tag]);
     }
 }
 
@@ -759,7 +779,7 @@ pub fn strip_ansi_codes(input: &str) -> String {
                     continue;
                 }
                 _ => {
-                    i += 2;
+                    i = skip_unknown_escape(input, i);
                     continue;
                 }
             }
@@ -802,5 +822,14 @@ mod tests {
     fn strip_ansi_removes_csi_and_osc_sequences() {
         let raw = "\x1b[32mOK\x1b[0m \x1b]0;titulo\x07listo";
         assert_eq!(strip_ansi_codes(raw), "OK listo");
+    }
+
+    #[test]
+    fn ansi_parsers_handle_escape_followed_by_multibyte_utf8_without_panicking() {
+        let raw = "inicio\x1bñfin\x1b⚡ok";
+        assert_eq!(strip_ansi_codes(raw), "iniciofinok");
+        let segments = parse_ansi_segments(raw);
+        let text: String = segments.into_iter().map(|(_, s)| s).collect();
+        assert_eq!(text, "iniciofinok");
     }
 }

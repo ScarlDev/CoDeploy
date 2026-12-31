@@ -37,6 +37,9 @@ jobs:
       - name: Check formatting
         run: cargo fmt -- --check
 
+      - name: Lint shell scripts
+        run: shellcheck install.sh uninstall.sh
+
       - name: Run Clippy
         run: cargo clippy --all-targets -- -D warnings
 
@@ -45,3 +48,15 @@ jobs:
 
       - name: Build release binary
         run: cargo build --release
+
+  audit:
+    name: Security Audit
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Audit Cargo dependencies
+        uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
